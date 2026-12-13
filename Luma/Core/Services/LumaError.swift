@@ -33,7 +33,9 @@ enum LumaError: LocalizedError {
         if let error = error as? AuthenticationError { return error.localizedDescription }
         if let error = error as? OutgoingQueueError { return error.localizedDescription }
         if let error = error as? MessageStoreError { return error.localizedDescription }
-        if let error = error as? V4AttachmentError { return error.localizedDescription }
+        if error is V4AttachmentError || error is V4VaultError || error is V4ProtocolError || error is FileTransferError {
+            return error.localizedDescription
+        }
         if let error = error as? SessionError {
             switch error {
             case .identityMismatch: return "好友身份已变化，请重新核对。"
@@ -41,19 +43,11 @@ enum LumaError: LocalizedError {
             default: return "聊天保护信息暂不可用，请稍后重试。"
             }
         }
-        if let error = error as? RemoteError {
-            if case .server(426, _) = error { return error.localizedDescription }
-            if case .server = error { return LumaError.network.localizedDescription }
-            if case .invalidResponse = error { return LumaError.network.localizedDescription }
-            if case .onlineMessagesUnavailable = error { return "暂时无法发送在线消息，请稍后重试。" }
-            return error.localizedDescription
-        }
+        if let error = error as? RemoteError { return error.localizedDescription }
         if error is KeychainError { return LumaError.auth.localizedDescription }
-        if error is EncryptionError || error is AsymmetricKeyError || error is MasterKeyError ||
-           error is SessionError || error is DeviceSessionError { return LumaError.crypto.localizedDescription }
+        if error is EncryptionError || error is AsymmetricKeyError || error is MasterKeyError { return LumaError.crypto.localizedDescription }
         if error is URLError { return LumaError.network.localizedDescription }
         if error is MessageRepositoryError { return LumaError.sync.localizedDescription }
-        if error is FileTransferError { return LumaError.storage.localizedDescription }
         return LumaError.storage.localizedDescription
     }
 }

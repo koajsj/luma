@@ -35,16 +35,24 @@ curl -fsSL https://raw.githubusercontent.com/koajsj/luma/main/deploy/install.sh 
 | --- | --- |
 | `luma status` | 查看容器和 HTTP 健康状态 |
 | `luma logs` | 查看最近 100 行后端日志；`luma logs caddy` 查看代理日志 |
-| `luma update` | 先备份，拉取 main，重建并检查健康；失败时恢复旧代码、数据库和文件 |
+| `luma update` | 检查 main，需更新时停服备份、快进、重建并检查就绪状态 |
 | `luma backup` | 停止写入并流式加密；local 模式解密校验，offline 无私钥时须异地校验 |
 | `luma backup migrate /opt/luma/backups/旧目录` | 验证旧明文备份并生成独立的 `.encrypted` 加密副本；原目录不变 |
 | `luma backup-key rotate` | 轮换后续备份的本地接收密钥；旧私钥保留供旧备份恢复 |
 | `luma restore /opt/luma/backups/时间戳` | 先认证和校验，确认后替换数据库与密文目录 |
-| `luma restore recover` | 中断后用加密的原数据库快照、原配置和旧目录恢复旧服务 |
+| `luma restore recover` | 按恢复日志继续补偿，或只完成代理启动与清理 |
 | `luma domain change [新域名]` | 修改域名、启动 Caddy、检查 HTTPS；失败时恢复旧配置 |
 | `luma rollback [备份目录]` | 确认后先备份当前版本，再恢复较早的代码与对应数据 |
 
 备份存在 `/opt/luma/backups`，不自动删除。加密格式 `FORMAT=2`（offline 标识需新版恢复脚本）：`postgres.dump.age` 和 `storage.tar.gz.age` 用 `age` 的原生接收者加密格式保护，`MANIFEST.age` 认证版本、UserID HMAC 密钥标识、密钥标识和两份密文的 SHA-256。备份目录仅含加密数据和非秘密元数据，不含 `.env` 或私钥。`age` 自行生成随机文件密钥并认证密文；脚本不自行实现密码学。备份期间短暂停止后端与 Caddy 以固定数据库和密文目录；备份前请等待大文件上传完成。回滚会覆盖备份后新增数据，更新和手动回滚都会先备份当前状态。
+
+### 更新期间如何保护新消息
+
+`luma update` 先检查远端版本。没有更新或不能快进时不暂停服务。需要更新时，从创建备份到后端重新就绪，Caddy 保持停止，期间无法收发消息。更新使用本次备份返回的路径，不会选择其他目录里碰巧排在最后的快照。`luma rollback` 会先预检目标归档并要求确认，再停服保存当前状态。
+
+- 代理开放前，如果配置、构建、迁移、授权或后端就绪检查失败，更新脚本会尝试从本次快照恢复。若当前配置已无法解析或恢复工具不可用，自动补偿也可能失败。此时保留备份并人工核对代码、数据卷和日志。
+- 开始启动代理后，即使外网探测失败，也可能已有客户端写入。此时命令返回失败，不自动覆盖数据库。先用 `luma status` 和 `luma logs caddy` 排查，再核对 DNS、证书和代理状态。
+- 维护过程意外中断时，先确认当前提交和本次备份路径。若存在 `restore-state`，按下文处理。若尚未进入恢复流程，可能只有停机快照，需核实数据和版本后决定继续启动还是显式恢复。
 
 ### 备份密钥：选择恢复便利性或离线隔离
 
@@ -66,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/koajsj/luma/main/deploy/install.sh 
    ```bash
    set -o pipefail
    age -d -i luma-recovery.key backup/MANIFEST.age | python3 deploy/backup-format.py verify-manifest backup
-   age -d -i luma-recovery.key backup/postgres.dump.age | pg_restore -l >/dev/null
+   age -d -i luma-recovery.key backup/postgres.dump.age | pg_restore --exit-on-error --file=/dev/null
    age -d -i luma-recovery.key backup/storage.tar.gz.age | python3 deploy/backup-format.py verify-storage >/dev/null
    ```
 
@@ -76,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/koajsj/luma/main/deploy/install.sh 
 
 ### offline 模式的维护与中断恢复
 
-没有离线私钥时，`luma update` / `luma rollback` 在备份、拉取代码及数据替换前停止；`luma restore` 在替换数据前停止。不可能同时做到“VPS 无解密能力”和“VPS 无人值守解密回滚”。
+离线模式下，`luma update` 可先获取远端提交信息，但没有离线私钥时无法开始维护备份、切换工作区或替换数据。`luma rollback` 和 `luma restore` 也会在替换数据前停止。离线隔离需要有人提供恢复密钥才能解密回滚。
 
 维护时，在确认 VPS 可信后通过受控渠道**临时**将必要私钥送入内存文件系统（例如 `/run/luma-maintenance/identity`，目录 `700`、文件 `600`）。脚本用 `findmnt` 强制要求 tmpfs/ramfs，并拒绝活动 swap；不会自动关闭交换空间或改变服务器配置。只通过进程环境传入**文件路径**，不把私钥或路径写入 `.env`：
 
@@ -98,11 +106,11 @@ LUMA_BACKUP_IDENTITY=/run/luma-maintenance/identity luma restore recover
 
 恢复到不支持 offline 模式的旧代码后，旧脚本可能忽略新配置并重新使用本机密钥；再次运行备份/更新自动化前，必须先审核并安装支持 offline 的维护脚本。备份中没有私钥和 `.env`，跨服务器还需另行保管原 UserID HMAC 密钥。
 
-恢复先认证 `MANIFEST.age`、校验密文哈希和完整的数据库/附件归档，再检查 UserID HMAC 密钥、代码祖先版本和磁盘可用空间，最后要求输入 `RESTORE`。数据替换前会停止对外服务，并把原数据库流式加密成 `/opt/luma/config/restore-state/previous-db.age`，保留原配置及旧密文目录，直到新服务通过 `/ready`。INT/TERM 或一般命令失败会尝试补偿；补偿失败时停止后端和 Caddy，保留恢复状态与原数据。主机断电或 SIGKILL 后，**先保持服务停机**，运行 `luma restore recover`，成功并确认 `/ready` 后才能再次备份或更新。磁盘空间预检只提供保守估算，不能保证磁盘故障时自动补偿成功；此时不要手动删除 `restore-state`、旧目录或唯一备份。
+恢复先核对 `MANIFEST.age` 与密文哈希，通过 `pg_restore` 将转储解析到空设备并检查附件归档（不写数据库，仍不能代替实际还原演练），再检查 UserID HMAC 密钥、代码祖先版本和磁盘可用空间，最后要求输入 `RESTORE`。数据替换前会停止对外服务，并把原数据库流式加密成 `/opt/luma/config/restore-state/previous-db.age`，保留原配置及旧密文目录，直到新服务通过 `/ready`。开放代理前发生 INT/TERM 或一般命令失败会尝试补偿。补偿失败时尝试停服，保留恢复状态与原数据。写入 `publishing` 标记后，恢复命令只重新启动依赖、后端和代理并检查就绪，不再回写旧快照。`committed` 标记表示只需清理旧目录和日志。主机断电或 SIGKILL 后，**先保持服务停机**，运行 `luma restore recover`，成功并确认 `/ready` 后才能再次备份或更新。磁盘空间预检只提供保守估算，不能保证磁盘故障时自动补偿成功；此时不要手动删除 `restore-state`、旧目录或唯一备份。
 
-恢复日志还保留了本次恢复所用的脚本副本。如果切换到旧代码后 `luma restore recover` 不可用，使用 `bash /opt/luma/config/restore-state/restore.sh recover`；不要先更新代码或删除日志。数据目录与配置目录位于同一文件系统时，空间预检会合并计算数据库快照、暂存目录和恢复空间。`recover` 完成后需再次核对服务和数据；无法通过就绪检查时保持停机并保留所有快照。
+跨版本恢复期间，管理命令保留能识别本次日志的版本。`luma restore recover` 优先使用日志中保存的脚本和库，避免旧代码误读新标记。此时其他维护命令暂停，只能查看状态和日志。恢复提交后先移出活动日志，再切换管理命令。若清理或命令更新中断，检查配置目录中受保护的 `restore-state.done-*` 残留和管理命令版本，不要把已完成的日志移回活动目录。如管理命令失效且活动日志仍在，可以直接运行 `bash /opt/luma/config/restore-state/restore.sh recover`。数据目录与配置目录位于同一文件系统时，空间预检会合并计算数据库快照、暂存目录和恢复空间。`recover` 完成后需再次核对服务和数据；无法通过就绪检查时保持停机并保留所有快照。
 
-旧版没有 `FORMAT` 的备份仍支持恢复，但它们是明文且 `SHA256SUMS` 不具备来源认证，必须来自可信位置，交互时需输入 `RESTORE LEGACY`。先运行 `luma backup migrate /opt/luma/backups/旧目录` 生成新的加密副本并验证，再考虑单独安全处置旧目录；脚本不会自动删除或覆盖。恢复要求备份的 `VERSION` 为当前 main 的祖先；跨版本时仅切换到支持独立数据库账号的对应代码；更早的归档须按下文显式保留当前代码恢复，不能重新让 API 使用管理员。更新失败调用当前新版恢复脚本处理其备份，恢复旧代码、数据库、配置和文件。
+旧版没有 `FORMAT` 的备份仍支持恢复，但它们是明文且 `SHA256SUMS` 不具备来源认证，必须来自可信位置，交互时需输入 `RESTORE LEGACY`。先运行 `luma backup migrate /opt/luma/backups/旧目录` 生成新的加密副本并验证，再考虑单独安全处置旧目录；脚本不会自动删除或覆盖。恢复要求备份的 `VERSION` 为当前 main 的祖先；跨版本时仅切换到支持独立数据库账号的对应代码；更早的归档须按下文显式保留当前代码恢复，不能重新让 API 使用管理员。
 
 ## 更换服务器
 
@@ -149,9 +157,9 @@ LUMA_RESTORE_KEEP_CODE=1 luma restore /opt/luma/backups/旧时间戳
 # 交互输入 RESTORE CURRENT CODE；跨服务器仍按原参数提供旧 env/离线私钥。
 ```
 
-该选项仅保留当前代码，不跳过 age、哈希、HMAC、磁盘空间、备份版本格式或恢复确认；更高 schema 不能因它而被旧 API 接受。任何失败仍用原代码/配置/数据库快照/旧文件目录补偿；不得为了启动而改回管理员连接。恢复失败保留 `restore-state`，按原恢复步骤处理。
+该选项仅保留当前代码，不跳过 age、哈希、HMAC、磁盘空间、备份版本格式或恢复确认；更高 schema 不能因它而被旧 API 接受。仅在写入 `publishing` 前尝试补偿。进入代理开放阶段后可能已有新写入，此时只继续就绪检查与清理。未结束的恢复需保留 `restore-state`，按上文步骤处理，不得改回管理员连接。
 
-已在临时 PostgreSQL 17 验证真实授权脚本、拒绝权限、dump/restore 后重新授权；脚本阶段失败有本地控制流回归。**尚未运行 Docker/Ubuntu 的完整 install/update/restore/rollback 故障注入，不能把静态 Compose 检查视为容器部署验收。** 对旧卷的实际切换继续保留人工门禁。
+已在临时 PostgreSQL 17 验证真实授权脚本、拒绝权限、dump/restore 后重新授权；历史版本的脚本阶段失败有本地控制流回归记录。当前脚本尚未做运行验证。**尚未运行 Docker/Ubuntu 的完整 install/update/restore/rollback 故障注入，不能把静态 Compose 检查视为容器部署验收。** 对旧卷的实际切换继续保留人工门禁。
 
 ### 自定义账号（非默认 Compose）
 
@@ -198,7 +206,7 @@ SQL
 | 新安装 | 固定测试版本执行安装，选择 IP 模式仅做无凭据健康检查；另用隔离测试域名/受信测试 CA 检查 TLS/WSS | `migrate`、`db-grants` 成功退出后 API/代理才就绪；`/health`、`/ready` 均正常。IP HTTP 成功不算 HTTPS 或认证通过。 |
 | 旧数据卷迁入 | 旧版写入合成账号、密文消息/附件，验证备份可解密；保存数据卷/配置快照，再显式运行新版 deploy | 原账号/表所有权及 HMAC/age 材料不变；仅增加运行口令。相同密文/行数可读，API 为 `luma_api`；失败保持停机，不退回管理员 API。 |
 | 迁移/授权失败 | 在 VM 分别制造不可用迁移和异常运行角色 ACL；运行维护入口，检查进程退出码 | 任一步失败不启动后续 API/Caddy；原数据和可用备份保留，异常权限不静默覆盖。人工修复后从同一状态续办。 |
-| 更新与自动补偿 | 从支持权限拆分的旧测试提交运行 `luma update`；分别在构建、迁移、授权、readiness 阶段制造失败 | 新版成功须 ready；失败恢复同一旧代码/配置/数据库/附件组合，恢复后重新授权。比较行数、密文摘要、版本和 API 角色；失败仍返回非零。 |
+| 更新与自动补偿 | 从支持权限拆分的旧测试提交运行 `luma update`；分别在构建、迁移、授权、后端就绪和代理开放后制造失败 | 开放前核对停机期间无外部写入，自动恢复使用本次快照并重新授权。开放后模拟外部探测失败，确认不回写旧数据。两种失败都应返回非零。 |
 | local/offline 备份 | local 模式创建并独立解密；offline 模式只配置外部公钥创建新归档，维护时按本指南临时提供内存私钥 | 归档不含 `.env`/私钥；旧钥可恢复旧归档但不能解密新 offline 归档。offline 无私钥时 backup 可加密，update/restore/rollback 在破坏性操作前拒绝。 |
 | 恢复预检 | 在副本上分别用错误 identity、篡改密文、删必要文件、制造空间不足；执行 restore | 非零退出；现有数据库/storage/config 摘要不变；不删除原归档或旧钥，不进入破坏性阶段。 |
 | 恢复中断 | 在日志持久化、原库快照验证、`db-mutating`、`storage-mutating`、就绪检查后等边界分别发送 TERM；另从 VM 快照做 SIGKILL/重启 | 要么整体完成，要么完整补偿，要么对外停机并保留 `restore-state`、原库加密快照及旧 storage。按 `luma restore recover` 续办；缺离线密钥时保持门禁，不能半库半文件运行。 |

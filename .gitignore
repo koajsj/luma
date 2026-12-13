@@ -2,11 +2,13 @@
 DerivedData/
 *.xcuserstate
 xcuserdata/
-backend/.env.local
+/.claude/launch.json
 backend/local-data/
 backend/local-certs/
 .env
-**/.env
+.env.*
+!.env.example
+!.env.local.example
 *.pem
 *.key
 *.p8

@@ -79,8 +79,9 @@ struct RemoteAccountRepository {
                                      body: JSONEncoder().encode(["requestID": requestID.uuidString.lowercased()]))
     }
 
-    func removeFriend(backendUserID: UUID) async throws {
-        _ = try await client.request("DELETE", path: "/friend/\(backendUserID.uuidString.lowercased())")
+    func removeFriend(backendUserID: UUID, beforeTransmission: @escaping @MainActor () throws -> Void) async throws {
+        _ = try await client.request("DELETE", path: "/friend/\(backendUserID.uuidString.lowercased())",
+                                     beforeTransmission: beforeTransmission)
     }
 
     func block(backendUserID: UUID) async throws {

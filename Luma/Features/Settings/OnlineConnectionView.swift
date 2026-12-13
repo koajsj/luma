@@ -15,7 +15,7 @@ struct OnlineConnectionView: View {
     @State private var pending: [RemoteFriendRequest] = []
     @State private var remoteDevices: [RemoteDeviceInfo] = []
     @State private var revokingDevice: RemoteDeviceInfo?
-    @State private var eventCount = 0
+    @State private var eventCount: Int?
     @State private var remotePresence: PresenceSnapshot?
     @State private var errorMessage: String?
     @State private var notice: String?
@@ -45,7 +45,7 @@ struct OnlineConnectionView: View {
                         .disabled(address.isEmpty || working)
                 }
             } header: { Text("连接") } footer: {
-                Text("默认使用本地聊天；进入聊天后可显式切换在线开发模式。调试地址可在 Xcode Run Scheme 设置 LUMA_DEV_API_URL，也可在此输入。仅接受设备信任的 HTTPS，本地密码、PIN 和 Master Key 不会上传。")
+                Text("请使用设备信任的 HTTPS 地址。在线登录后会自动同步并重试待发消息，不上传本机密码、PIN 或主密钥。")
             }
 
             if hasTokens {
@@ -103,20 +103,22 @@ struct OnlineConnectionView: View {
                             Button("接受") { run { try await decide(item, accept: true) } }
                             Button("拒绝") { run { try await decide(item, accept: false) } }
                         }
+                        .buttonStyle(.borderless)
                     }
                 } header: { Text("好友请求") } footer: {
-                    Text("好友关系需要双方确认。默认聊天仍在本地；在线文字模式需先核对身份指纹。")
+                    Text("好友关系需要双方确认。发送在线消息前，请到好友资料核对安全码。")
                 }
                 Section {
                     Button("检查服务器待处理事件") { run { try await inspectSync() } }
-                    LabeledContent("待处理事件", value: "\(eventCount)")
+                    LabeledContent("上次检查", value: eventCount.map { "\($0) 条" } ?? "尚未检查")
                 } header: { Text("同步状态") } footer: {
-                    Text("此处只检查待处理数量。聊天页显式切换在线模式后才验证信封、保存本地密文并确认游标。")
+                    Text("手动检查只读取下一批事件数量，最多 200 条。账号解锁后会自动同步。")
                 }
             }
             if working { ProgressView("正在连接") }
             if let notice { Text(notice).foregroundStyle(.secondary) }
         }
+        .disabled(working)
         .navigationTitle("服务器连接")
         .confirmationDialog("撤销设备？", isPresented: Binding(get: { revokingDevice != nil }, set: { if !$0 { revokingDevice = nil } })) {
             Button("撤销设备", role: .destructive) {
@@ -132,13 +134,12 @@ struct OnlineConnectionView: View {
             Text("此设备的服务器令牌会失效，连接将断开。其本机离线数据不会被远程擦除。")
         }
         .task { loadState() }
-        .task(id: hasTokens) {
-            guard hasTokens else { return }
-            await viewModel.watchHints {
-                if let count = try? await viewModel.inspectSync() {
-                    await MainActor.run { eventCount = count }
-                }
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .remoteLoginChanged)) { note in
+            if note.object as? String == user.userID { loadState() }
+        }
+        .onChange(of: searchID) { _, _ in
+            found = nil
+            remotePresence = nil
         }
         .alert("在线操作失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("确认", role: .cancel) { errorMessage = nil }
@@ -149,12 +150,21 @@ struct OnlineConnectionView: View {
         do {
             (registration, hasTokens) = try viewModel.localState()
             pendingRevocation = try viewModel.pendingRevocation()
+            if !hasTokens {
+                profile = nil
+                remoteDevices = []
+                pending = []
+                found = nil
+                remotePresence = nil
+                eventCount = nil
+            }
             address = registration?.baseURL.absoluteString ?? ProcessInfo.processInfo.environment["LUMA_DEV_API_URL"] ?? ""
         } catch { errorMessage = LumaError.message(for: error) }
     }
 
     private func run(_ operation: @escaping () async throws -> Void) {
         guard !working else { return }
+        notice = nil
         working = true
         Task { @MainActor in
             defer { working = false }
@@ -167,7 +177,7 @@ struct OnlineConnectionView: View {
         registration = try await viewModel.register(address: address)
         hasTokens = true
         try await refresh()
-        notice = "此设备已登记。聊天默认保持本地模式。"
+        notice = "此设备已登记。已开启账号自动同步。"
     }
 
     private func login() async throws {
@@ -178,10 +188,7 @@ struct OnlineConnectionView: View {
 
     private func signOut() async throws {
         try await viewModel.signOut()
-        hasTokens = false
-        pendingRevocation = false
-        profile = nil
-        pending = []
+        loadState()
     }
 
     private func retryPendingRevocation() async throws {
@@ -201,6 +208,7 @@ struct OnlineConnectionView: View {
     }
 
     private func search() async throws {
+        found = nil
         remotePresence = nil
         found = try await viewModel.search(searchID)
     }

@@ -81,7 +81,7 @@ private struct AccountSettingsView: View {
             }
         }
         .navigationTitle("账号")
-        .sheet(isPresented: $showingDeleteAccount) {
+        .protectedSheet(isPresented: $showingDeleteAccount) {
             NavigationStack {
                 Form {
                     Section {
@@ -169,8 +169,8 @@ private struct AccountAccessSettingsView: View {
             }
         }
         .navigationTitle("登录与解锁")
-        .sheet(isPresented: $showingPassword) { PasswordEditor(user: user).interactiveDismissDisabled() }
-        .sheet(isPresented: $showingPIN) { PINEditor().interactiveDismissDisabled() }
+        .protectedSheet(isPresented: $showingPassword) { PasswordEditor(user: user).interactiveDismissDisabled() }
+        .protectedSheet(isPresented: $showingPIN) { PINEditor().interactiveDismissDisabled() }
         .alert("设置失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("确认", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }

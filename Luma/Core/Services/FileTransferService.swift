@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 enum FileTransferError: LocalizedError {
     case missing
@@ -49,6 +50,34 @@ struct FileTransferService: FileProvider {
     func clearPendingUpload(attachmentID: UUID) throws {
         let file = uploadURL(for: attachmentID)
         if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+    }
+
+    /// Re-read current ownership on every cleanup, including resumed restores.
+    func removeOrphans(in context: ModelContext) throws {
+        guard FileManager.default.fileExists(atPath: accountDirectory.path) else { return }
+        let owner = ownerID
+        let conversations = Set(try context.fetch(FetchDescriptor<Conversation>(
+            predicate: #Predicate { $0.ownerID == owner })).map(\.id))
+        let queued = Set(try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>(
+            predicate: #Predicate { $0.ownerID == owner })).map(\.messageID))
+        var files = Set<UUID>(), uploads = Set<UUID>()
+        var page = FetchDescriptor<Attachment>(sortBy: [SortDescriptor(\.id)])
+        page.fetchLimit = 128
+        var offset = 0
+        while true {
+            page.fetchOffset = offset
+            let batch = try context.fetch(page)
+            if batch.isEmpty { break }
+            let ids = batch.map(\.messageID)
+            let messages = try context.fetch(FetchDescriptor<Message>(predicate: #Predicate { ids.contains($0.id) }))
+            let owned = Set(messages.filter { conversations.contains($0.conversationID) }.map(\.id))
+            for file in batch where owned.contains(file.messageID) {
+                files.insert(file.id)
+                if queued.contains(file.messageID) { uploads.insert(file.id) }
+            }
+            offset += batch.count
+        }
+        try removeOrphans(validAttachmentIDs: files, pendingUploadIDs: uploads)
     }
 
     func removeOrphans(validAttachmentIDs: Set<UUID>, pendingUploadIDs: Set<UUID>) throws {

@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"context"
 	"encoding/base64"
 	"errors"
 	"github.com/google/uuid"
@@ -204,7 +203,10 @@ func (s Service) Refresh(w http.ResponseWriter, r *http.Request) {
 	e = tx.QueryRow(r.Context(), "SELECT rs.device_id,rs.family_id,rs.used_at IS NOT NULL,d.auth_public_key FROM refresh_sessions rs JOIN devices d ON d.id=rs.device_id JOIN users u ON u.id=d.user_id WHERE u.disabled_at IS NULL AND rs.token_hash=$1 AND rs.expires_at>now() AND rs.revoked_at IS NULL AND d.revoked_at IS NULL FOR UPDATE OF rs", crypto.Hash(in.RefreshToken)).Scan(&did, &family, &used, &publicKey)
 	if e != nil {
 		var revoked bool
-		_ = tx.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM refresh_sessions rs JOIN devices d ON d.id=rs.device_id WHERE rs.token_hash=$1 AND d.revoked_at IS NOT NULL)", crypto.Hash(in.RefreshToken)).Scan(&revoked)
+		if !errors.Is(e, pgx.ErrNoRows) || tx.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM refresh_sessions rs JOIN devices d ON d.id=rs.device_id WHERE rs.token_hash=$1 AND d.revoked_at IS NOT NULL)", crypto.Hash(in.RefreshToken)).Scan(&revoked) != nil {
+			middleware.Fail(w, r, 503, "storage_unavailable")
+			return
+		}
 		if revoked {
 			middleware.Fail(w, r, 401, "device_revoked")
 			return
@@ -272,7 +274,10 @@ func (s Service) Require(next http.Handler) http.Handler {
 		e := s.DB.QueryRow(r.Context(), "SELECT d.user_id,d.id,d.auth_public_key FROM access_sessions a JOIN devices d ON d.id=a.device_id JOIN users u ON u.id=d.user_id WHERE a.token_hash=$1 AND a.expires_at>now() AND a.revoked_at IS NULL AND d.revoked_at IS NULL AND u.disabled_at IS NULL", crypto.Hash(token)).Scan(&uid, &did, &publicKey)
 		if e != nil {
 			var revoked bool
-			_ = s.DB.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM access_sessions a JOIN devices d ON d.id=a.device_id WHERE a.token_hash=$1 AND d.revoked_at IS NOT NULL)", crypto.Hash(token)).Scan(&revoked)
+			if !errors.Is(e, pgx.ErrNoRows) || s.DB.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM access_sessions a JOIN devices d ON d.id=a.device_id WHERE a.token_hash=$1 AND d.revoked_at IS NOT NULL)", crypto.Hash(token)).Scan(&revoked) != nil {
+				middleware.Fail(w, r, 503, "storage_unavailable")
+				return
+			}
 			if revoked {
 				middleware.Fail(w, r, 401, "device_revoked")
 				return
@@ -313,15 +318,4 @@ func (s Service) proof(w http.ResponseWriter, r *http.Request, did string, publi
 		return false
 	}
 	return true
-}
-func DeviceOwner(ctx context.Context, p *pgxpool.Pool, user, device string) error {
-	var ok bool
-	e := p.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM devices WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL)", device, user).Scan(&ok)
-	if e != nil {
-		return e
-	}
-	if !ok {
-		return errors.New("device not owned")
-	}
-	return nil
 }

@@ -169,7 +169,11 @@ func (s Service) Remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag, e := tx.Exec(r.Context(), "DELETE FROM friendships WHERE user_a=LEAST($1::uuid,$2::uuid) AND user_b=GREATEST($1::uuid,$2::uuid)", me, other)
-	if e != nil || tag.RowsAffected() == 0 {
+	if e != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
+	if tag.RowsAffected() == 0 {
 		middleware.Fail(w, r, 404, "not_found")
 		return
 	}

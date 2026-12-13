@@ -1,8 +1,10 @@
 .git
 .github
+.claude
+**/.DS_Store
 .env
 **/.env
-**/.env.local
+**/.env.*
 **/*.pem
 **/*.key
 **/*.p12
@@ -17,5 +19,6 @@ backend/local-certs
 deploy/backups
 deploy/data
 Luma
+Luma.xcodeproj
 LumaTests
 Documentation

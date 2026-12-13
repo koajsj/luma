@@ -4,11 +4,18 @@ umask 077
 source "$(dirname "$0")/lib.sh"
 source "$(dirname "$0")/backup-crypto.sh"
 require_install
+maintenance=0
+if [[ ${LUMA_UPDATE_SNAPSHOT:-} == 1 ]]; then
+    [[ /proc/self/fd/9 -ef /opt/luma/config/operation.lock ]] || die '维护备份仅供更新和回滚内部使用。'
+    maintenance=1
+    # Only the exact completed snapshot path goes to the caller.
+    exec 3>&1 1>&2
+fi
 lock_operation
 require_no_incomplete_restore
 ensure_backup_key
 verify_new_backup=1
-if [[ $(backup_key_mode) == offline && -z ${LUMA_BACKUP_IDENTITY:-} ]]; then
+if (( ! maintenance )) && [[ $(backup_key_mode) == offline && -z ${LUMA_BACKUP_IDENTITY:-} ]]; then
     verify_new_backup=0
     printf '离线密钥模式：本机只加密，不具备解密能力；完成后必须在独立可信设备验证备份。\n' >&2
 else
@@ -21,7 +28,7 @@ if [[ ${1:-} == migrate ]]; then
     [[ $legacy == "$BACKUP_DIR/"* && -d $legacy && ! -e $legacy/FORMAT ]] ||
         die '只能转换 backups 内的旧版明文备份。'
     python3 "$APP_DIR/deploy/backup-format.py" verify-legacy "$legacy" || die '旧备份完整性校验失败。'
-    compose exec -T postgres pg_restore -l < "$legacy/postgres.dump" >/dev/null || die '旧数据库归档损坏。'
+    check_database_archive < "$legacy/postgres.dump" || die '旧数据库归档损坏。'
     python3 "$APP_DIR/deploy/backup-format.py" verify-storage < "$legacy/storage.tar.gz" >/dev/null ||
         die '旧密文目录归档损坏。'
     complete="$legacy.encrypted"
@@ -84,12 +91,18 @@ backup_create_manifest "$target"
 if (( verify_new_backup )); then
     backup_identity_args "$(cat "$target/BACKUP_KEY_ID")"
     backup_validate_manifest "$target" || die '备份认证校验失败。'
-    backup_decrypt "$target/postgres.dump.age" | compose exec -T postgres pg_restore -l >/dev/null || die '数据库备份验证失败。'
+    backup_decrypt "$target/postgres.dump.age" | check_database_archive || die '数据库备份验证失败。'
     backup_decrypt "$target/storage.tar.gz.age" |
         python3 "$APP_DIR/deploy/backup-format.py" verify-storage >/dev/null || die '密文目录备份验证失败。'
 fi
 chmod 600 "$target"/*
 mv "$target" "$complete"
+if (( maintenance )); then
+    printf '%s\n' "$complete" >&3
+    # The caller now owns the maintenance window. Do not admit intervening writes.
+    services_stopped=0
+    exit 0
+fi
 resume_services >/dev/null
 health >/dev/null || die '备份后服务健康检查失败。'
 services_stopped=0

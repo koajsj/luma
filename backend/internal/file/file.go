@@ -6,17 +6,52 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	"io"
+
 	"luma/backend/internal/config"
 	"luma/backend/internal/middleware"
-	"net/http"
-	"time"
 )
+
+// iOS limits plaintext to 20 MiB. The v4 AES-GCM combined encoding adds
+// a 12-byte nonce and a 16-byte tag. Only apply this limit to new tickets.
+const maxCiphertextSize = (20 << 20) + 12 + 16
+
+// Bound the number of simultaneous staging files and storage streams across
+// clients. Do not queue an unbounded number of handlers waiting for a slot.
+var transfers = make(chan struct{}, 8)
+
+func beginTransfer(w http.ResponseWriter, r *http.Request) (context.Context, func()) {
+	select {
+	case transfers <- struct{}{}:
+	default:
+		w.Header().Set("Retry-After", "5")
+		middleware.Fail(w, r, 503, "file_transfer_busy")
+		return nil, nil
+	}
+	deadline := time.Now().Add(5 * time.Minute)
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	controller := http.NewResponseController(w)
+	// Leave time to return an error even when the upload read times out.
+	_ = controller.SetWriteDeadline(deadline.Add(5 * time.Second))
+	if r.Method == http.MethodPut {
+		_ = controller.SetReadDeadline(deadline)
+	}
+	return ctx, func() {
+		cancel()
+		<-transfers
+	}
+}
 
 type Service struct {
 	DB      *pgxpool.Pool
@@ -24,11 +59,10 @@ type Service struct {
 }
 
 func (s Service) CheckStorage(ctx context.Context) error {
-	checker, ok := s.Storage.(interface{ Check(context.Context) error })
-	if !ok {
+	if s.Storage == nil {
 		return errors.New("object storage unavailable")
 	}
-	return checker.Check(ctx)
+	return s.Storage.Check(ctx)
 }
 
 func New(c config.Config, db *pgxpool.Pool) (Service, error) {
@@ -66,7 +100,7 @@ func (s Service) Init(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash, e := base64.RawURLEncoding.DecodeString(in.CiphertextHash)
-	if e != nil || len(hash) != 32 || in.CiphertextSize < 1 || in.CiphertextSize > 100<<20 {
+	if e != nil || len(hash) != 32 || in.CiphertextSize < 1 || in.CiphertextSize > maxCiphertextSize {
 		middleware.Fail(w, r, 400, "invalid_ciphertext_metadata")
 		return
 	}
@@ -79,22 +113,50 @@ func (s Service) Init(w http.ResponseWriter, r *http.Request) {
 	}
 	middleware.JSON(w, 201, map[string]any{"attachmentID": id, "uploadPath": "/v1/files/" + id + "/upload", "expiresIn": 300})
 }
+
+func validID(w http.ResponseWriter, r *http.Request, id string) bool {
+	if len(id) != 36 || uuid.Validate(id) != nil {
+		middleware.Fail(w, r, 400, "invalid_attachment_id")
+		return false
+	}
+	return true
+}
+
+// Do not turn a transient lookup failure into a missing ticket. The iOS
+// client replaces its upload ticket on 404/409 and reuses it on 503.
+func lookupOK(w http.ResponseWriter, r *http.Request, err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		middleware.Fail(w, r, 404, "not_found")
+	} else {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+	}
+	return false
+}
+
 func (s Service) Upload(w http.ResponseWriter, r *http.Request) {
-	if !s.ready(w, r) {
+	if !s.ready(w, r) || !validID(w, r, r.PathValue("id")) {
 		return
 	}
-	id := r.PathValue("id")
-	var key string
+	ctx, finish := beginTransfer(w, r)
+	if finish == nil {
+		return
+	}
+	defer finish()
+	id, me := r.PathValue("id"), middleware.Current(r).UserID
+	var key, status string
 	var size int64
 	var expected []byte
-	var status string
-	var createdAt time.Time
-	e := s.DB.QueryRow(r.Context(), "SELECT object_key,ciphertext_size,ciphertext_hash,status,created_at FROM attachments WHERE id=$1 AND owner_user_id=$2 AND status IN ('pending','stored','verified')", id, middleware.Current(r).UserID).Scan(&key, &size, &expected, &status, &createdAt)
-	if e != nil {
-		middleware.Fail(w, r, 404, "not_found")
+	var expired bool
+	err := s.DB.QueryRow(ctx, `SELECT object_key,ciphertext_size,ciphertext_hash,status,
+		created_at < now()-interval '5 minutes' FROM attachments
+		WHERE id=$1 AND owner_user_id=$2 AND status IN ('pending','stored','verified')`, id, me).Scan(&key, &size, &expected, &status, &expired)
+	if !lookupOK(w, r, err) {
 		return
 	}
-	if status == "pending" && time.Since(createdAt) > 5*time.Minute {
+	if status == "pending" && expired {
 		middleware.Fail(w, r, 404, "upload_expired")
 		return
 	}
@@ -102,47 +164,68 @@ func (s Service) Upload(w http.ResponseWriter, r *http.Request) {
 		middleware.Fail(w, r, 400, "size_mismatch")
 		return
 	}
-	data, e := io.ReadAll(http.MaxBytesReader(w, r.Body, size))
-	if e != nil || int64(len(data)) != size {
+	h := sha256.New()
+	var dst io.Writer = h
+	var staged *stagedUpload
+	if status == "pending" {
+		staged, err = s.Storage.newUpload()
+		if err != nil {
+			middleware.Fail(w, r, 503, "object_storage_unavailable")
+			return
+		}
+		defer staged.discard()
+		dst = io.MultiWriter(staged, h)
+	}
+	n, err := io.Copy(dst, http.MaxBytesReader(w, r.Body, size))
+	if err != nil {
+		var storageErr *os.PathError
+		if errors.As(err, &storageErr) {
+			middleware.Fail(w, r, 503, "object_storage_unavailable")
+		} else {
+			middleware.Fail(w, r, 400, "size_mismatch")
+		}
+		return
+	}
+	if n != size {
 		middleware.Fail(w, r, 400, "size_mismatch")
 		return
 	}
-	h := sha256.Sum256(data)
-	if !bytes.Equal(h[:], expected) {
+	if !bytes.Equal(h.Sum(nil), expected) {
 		middleware.Fail(w, r, 400, "ciphertext_mismatch")
 		return
 	}
-	// A lost response must not force the client to create another ciphertext object.
-	// Complete still rechecks the stored object before marking it verified.
-	if status == "stored" || status == "verified" {
+	// A retry still authenticates the body, but never overwrites a live object.
+	if staged == nil {
 		w.WriteHeader(204)
 		return
 	}
-	e = s.Storage.Put(r.Context(), key, data)
-	if e != nil {
-		middleware.Fail(w, r, 503, "object_storage_unavailable")
-		return
-	}
-	tag, e := s.DB.Exec(r.Context(), "UPDATE attachments SET status='stored' WHERE id=$1 AND owner_user_id=$2 AND status='pending'", id, middleware.Current(r).UserID)
-	if e != nil {
-		// The object remains addressable only by its owner; reconciliation removes expired uploads.
-		middleware.Fail(w, r, 503, "storage_unavailable")
-		return
-	}
-	if tag.RowsAffected() == 0 {
-		var current string
-		if s.DB.QueryRow(r.Context(), "SELECT status FROM attachments WHERE id=$1 AND owner_user_id=$2",
-			id, middleware.Current(r).UserID).Scan(&current) == nil &&
-			(current == "stored" || current == "verified") {
-			w.WriteHeader(204)
-			return
+
+	// Take the row lock only after the client finished streaming. Concurrent
+	// deletes, retries and the reaper must serialize with object publication.
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "UPDATE attachments SET status='stored' WHERE id=$1 AND owner_user_id=$2 AND status='pending'", id, me)
+		if err != nil {
+			return err
 		}
-		_ = s.Storage.Delete(r.Context(), key)
+		if tag.RowsAffected() == 0 {
+			var current string
+			return tx.QueryRow(ctx, "SELECT status FROM attachments WHERE id=$1 AND owner_user_id=$2 AND status IN ('stored','verified')", id, me).Scan(&current)
+		}
+		return s.Storage.publish(ctx, key, staged, size)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
 		middleware.Fail(w, r, 409, "upload_expired")
+		return
+	}
+	if err != nil {
+		// Never delete on an ambiguous commit. The pending row is retryable
+		// and will be reconciled if the upload is abandoned.
+		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
 	w.WriteHeader(204)
 }
+
 func (s Service) Complete(w http.ResponseWriter, r *http.Request) {
 	if !s.ready(w, r) {
 		return
@@ -153,15 +236,22 @@ func (s Service) Complete(w http.ResponseWriter, r *http.Request) {
 	if !middleware.Decode(w, r, &in) {
 		return
 	}
+	if !validID(w, r, in.AttachmentID) {
+		return
+	}
+	ctx, finish := beginTransfer(w, r)
+	if finish == nil {
+		return
+	}
+	defer finish()
 	var key string
 	var size int64
 	var expected []byte
-	e := s.DB.QueryRow(r.Context(), "SELECT object_key,ciphertext_size,ciphertext_hash FROM attachments WHERE id=$1 AND owner_user_id=$2 AND status IN ('pending','stored','verified')", in.AttachmentID, middleware.Current(r).UserID).Scan(&key, &size, &expected)
-	if e != nil {
-		middleware.Fail(w, r, 404, "not_found")
+	e := s.DB.QueryRow(ctx, "SELECT object_key,ciphertext_size,ciphertext_hash FROM attachments WHERE id=$1 AND owner_user_id=$2 AND status IN ('pending','stored','verified')", in.AttachmentID, middleware.Current(r).UserID).Scan(&key, &size, &expected)
+	if !lookupOK(w, r, e) {
 		return
 	}
-	obj, e := s.Storage.Open(r.Context(), key)
+	obj, e := s.Storage.Open(ctx, key)
 	if e != nil {
 		middleware.Fail(w, r, 503, "object_storage_unavailable")
 		return
@@ -169,11 +259,15 @@ func (s Service) Complete(w http.ResponseWriter, r *http.Request) {
 	defer obj.Close()
 	h := sha256.New()
 	n, e := io.Copy(h, io.LimitReader(obj, size+1))
-	if e != nil || n != size || !bytes.Equal(h.Sum(nil), expected) {
+	if e != nil {
+		middleware.Fail(w, r, 503, "object_storage_unavailable")
+		return
+	}
+	if n != size || !bytes.Equal(h.Sum(nil), expected) {
 		middleware.Fail(w, r, 400, "ciphertext_mismatch")
 		return
 	}
-	tag, e := s.DB.Exec(r.Context(), "UPDATE attachments SET status='verified' WHERE id=$1 AND owner_user_id=$2 AND status IN ('pending','stored','verified')", in.AttachmentID, middleware.Current(r).UserID)
+	tag, e := s.DB.Exec(ctx, "UPDATE attachments SET status='verified' WHERE id=$1 AND owner_user_id=$2 AND status IN ('pending','stored','verified')", in.AttachmentID, middleware.Current(r).UserID)
 	if e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
@@ -185,19 +279,20 @@ func (s Service) Complete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 func (s Service) Download(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authorized(w, r); !ok {
+	if _, _, ok := s.authorized(w, r); !ok {
 		return
 	}
 	middleware.JSON(w, 200, map[string]any{"downloadPath": "/v1/files/" + r.PathValue("id") + "/content"})
 }
-func (s Service) authorized(w http.ResponseWriter, r *http.Request) (string, bool) {
-	if !s.ready(w, r) {
-		return "", false
+func (s Service) authorized(w http.ResponseWriter, r *http.Request) (string, int64, bool) {
+	if !s.ready(w, r) || !validID(w, r, r.PathValue("id")) {
+		return "", 0, false
 	}
 	id := r.PathValue("id")
 	me := middleware.Current(r).UserID
 	var key string
-	e := s.DB.QueryRow(r.Context(), `SELECT a.object_key FROM attachments a
+	var size int64
+	e := s.DB.QueryRow(r.Context(), `SELECT a.object_key,a.ciphertext_size FROM attachments a
 		LEFT JOIN messages m ON m.id=a.message_id AND m.deleted_at IS NULL
 		LEFT JOIN conversation_members cm ON cm.conversation_id=m.conversation_id AND cm.user_id=$2
 		WHERE a.id=$1 AND a.status IN ('complete','verified') AND
@@ -207,19 +302,23 @@ func (s Service) authorized(w http.ResponseWriter, r *http.Request) (string, boo
 		) AND NOT EXISTS (
 			SELECT 1 FROM blocks b WHERE (b.blocker=$2 AND b.blocked=a.owner_user_id)
 			OR (b.blocker=a.owner_user_id AND b.blocked=$2)
-		)))`, id, me).Scan(&key)
-	if e != nil {
-		middleware.Fail(w, r, 404, "not_found")
-		return "", false
+		)))`, id, me).Scan(&key, &size)
+	if !lookupOK(w, r, e) {
+		return "", 0, false
 	}
-	return key, true
+	return key, size, true
 }
 func (s Service) Content(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.authorized(w, r)
+	ctx, finish := beginTransfer(w, r)
+	if finish == nil {
+		return
+	}
+	defer finish()
+	key, size, ok := s.authorized(w, r.WithContext(ctx))
 	if !ok {
 		return
 	}
-	obj, e := s.Storage.Open(r.Context(), key)
+	obj, e := s.Storage.Open(ctx, key)
 	if e != nil {
 		middleware.Fail(w, r, 503, "object_storage_unavailable")
 		return
@@ -227,18 +326,23 @@ func (s Service) Content(w http.ResponseWriter, r *http.Request) {
 	defer obj.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment; filename=encrypted.bin")
-	_, _ = io.Copy(w, obj)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.Header().Set("Cache-Control", "private, no-store")
+	if _, e := io.CopyN(w, obj, size); e != nil {
+		// Once bytes were sent, close the stream rather than append JSON to a
+		// partial ciphertext or allow an apparently complete 200 response.
+		panic(http.ErrAbortHandler)
+	}
 }
 func (s Service) Delete(w http.ResponseWriter, r *http.Request) {
-	if !s.ready(w, r) {
+	if !s.ready(w, r) || !validID(w, r, r.PathValue("id")) {
 		return
 	}
 	id := r.PathValue("id")
 	me := middleware.Current(r).UserID
 	var key string
 	e := s.DB.QueryRow(r.Context(), "UPDATE attachments SET status='deleted' WHERE id=$1 AND owner_user_id=$2 RETURNING object_key", id, me).Scan(&key)
-	if e != nil {
-		middleware.Fail(w, r, 404, "not_found")
+	if !lookupOK(w, r, e) {
 		return
 	}
 	if e = s.Storage.Delete(r.Context(), key); e != nil {
@@ -259,48 +363,50 @@ func (s Service) Reconcile(ctx context.Context) error {
 	if s.Storage == nil {
 		return nil
 	}
-	rows, err := s.DB.Query(ctx, `SELECT id FROM attachments
-		WHERE status='deleted' OR (status IN ('pending','stored') AND created_at < $1)
-		OR (status='verified' AND message_id IS NULL AND created_at < $2)`,
-		time.Now().Add(-10*time.Minute), time.Now().Add(-24*time.Hour))
+	// Lock the candidates and revoke access in one bounded statement, skipping
+	// rows still being published or linked to a message. Close the result
+	// before touching storage so the tombstones are durable even on failure.
+	rows, err := s.DB.Query(ctx, `WITH stale AS (
+		SELECT id FROM attachments
+		WHERE status='deleted' OR (status IN ('pending','stored') AND created_at < now()-interval '10 minutes')
+		OR (status='verified' AND message_id IS NULL AND created_at < now()-interval '24 hours')
+		ORDER BY created_at, id LIMIT 512 FOR UPDATE SKIP LOCKED
+	) UPDATE attachments a SET status='deleted' FROM stale
+	WHERE a.id=stale.id RETURNING a.id, a.object_key`)
 	if err != nil {
 		return err
 	}
-	var items []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			break
+	type item struct {
+		id  pgtype.UUID
+		key string
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (item, error) {
+		var i item
+		err := row.Scan(&i.id, &i.key)
+		return i, err
+	})
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	if local, ok := s.Storage.(LocalStorage); ok {
+		cleanupErr = local.discardAbandonedUploads(ctx)
+	}
+	var deleted []pgtype.UUID
+	for _, i := range items {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		items = append(items, id)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, id := range items {
-		var key string
-		// Claim the stale row before removing its object. A concurrent message link
-		// can make a verified upload live between the listing and this update.
-		err = s.DB.QueryRow(ctx, `UPDATE attachments SET status='deleted' WHERE id=$1 AND
-			(status='deleted' OR (status IN ('pending','stored') AND created_at < $2)
-			OR (status='verified' AND message_id IS NULL AND created_at < $3)) RETURNING object_key`,
-			id, time.Now().Add(-10*time.Minute), time.Now().Add(-24*time.Hour)).Scan(&key)
-		if err == pgx.ErrNoRows {
+		if err := s.Storage.Delete(ctx, i.key); err != nil {
+			cleanupErr = err
 			continue
 		}
-		if err != nil {
-			return err
-		}
-		if err = s.Storage.Delete(ctx, key); err != nil {
-			return err
-		}
-		if _, err = s.DB.Exec(ctx, "DELETE FROM attachments WHERE id=$1 AND status='deleted'", id); err != nil {
+		deleted = append(deleted, i.id)
+	}
+	if len(deleted) > 0 {
+		if _, err := s.DB.Exec(ctx, "DELETE FROM attachments WHERE id = ANY($1::uuid[]) AND status='deleted'", deleted); err != nil {
 			return err
 		}
 	}
-	return nil
+	return cleanupErr
 }

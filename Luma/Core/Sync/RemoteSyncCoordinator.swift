@@ -20,10 +20,10 @@ struct RemoteSyncCoordinator {
         let prekeys = PreKeyManager(context: context, keychain: KeychainManager())
         try prekeys.purgeUsedKeyMaterial(for: repository.user.id)
         let checkpoint: RemoteSyncCheckpoint
-        if let existing = try context.fetch(FetchDescriptor<RemoteSyncCheckpoint>()).first(where: {
-            $0.ownerID == repository.user.id &&
-            $0.backendDeviceID == repository.registration.backendDeviceID
-        }) { checkpoint = existing }
+        let owner = repository.user.id
+        if let existing = try context.fetch(FetchDescriptor<RemoteSyncCheckpoint>(predicate: #Predicate {
+            $0.ownerID == owner && $0.backendDeviceID == deviceID
+        })).first { checkpoint = existing }
         else {
             checkpoint = RemoteSyncCheckpoint(ownerID: repository.user.id,
                 backendDeviceID: repository.registration.backendDeviceID)
@@ -42,10 +42,11 @@ struct RemoteSyncCoordinator {
             guard try repository.security.currentUserID() == repository.user.userID else {
                 throw MessageStoreError.locked
             }
-            guard event.deviceSeq == checkpoint.cursor + 1 else { throw DeviceSessionError.invalidEnvelope }
+            guard checkpoint.cursor < Int64.max, event.deviceSeq == checkpoint.cursor + 1 else { throw DeviceSessionError.invalidEnvelope }
             do {
                 if event.type == "device.revoked" {
-                    try applyDeviceRevoked(event)
+                    guard let revoked = event.routing.revokedDeviceID else { throw DeviceSessionError.invalidEnvelope }
+                    try repository.applyDeviceRevocation(revoked)
                 } else if event.routing.encryptionVersion == 4 {
                     try await repository.applyV4(event)
                 } else {
@@ -58,7 +59,7 @@ struct RemoteSyncCoordinator {
             }
             if event.type == "message.created", event.routing.encryptionVersion == 4,
                let messageID = event.routing.messageID,
-               try context.fetch(FetchDescriptor<Message>()).contains(where: { $0.id == messageID && !$0.isMine }) {
+               try context.message(id: messageID)?.isMine == false {
                 // A failed receipt leaves the event unacked; replay is safe after local persistence.
                 _ = try await repository.client.request("POST", path: "/messages/delivered",
                     body: JSONEncoder().encode(["messageID": messageID.uuidString.lowercased()]))
@@ -82,31 +83,5 @@ struct RemoteSyncCoordinator {
         }
         try await repository.drainSessionControls()
         return applied
-    }
-
-    private func applyDeviceRevoked(_ event: RemoteSyncEvent) throws {
-        guard let revoked = event.routing.revokedDeviceID,
-              revoked != repository.registration.backendDeviceID else { throw DeviceSessionError.invalidEnvelope }
-        let context = repository.context
-        for trust in try context.fetch(FetchDescriptor<RemoteDeviceTrust>()).filter({
-            $0.ownerID == repository.user.id && $0.backendDeviceID == revoked
-        }) { context.delete(trust) }
-        let vault = V4SessionVault()
-        try vault.deletePeer(userID: repository.user.userID,
-            localDeviceID: repository.registration.backendDeviceID, remoteDeviceID: revoked)
-        for session in try context.fetch(FetchDescriptor<V4SessionMetadata>()).filter({
-            $0.ownerID == repository.user.id && $0.remoteDeviceID == revoked
-        }) {
-            try vault.deletePeer(userID: repository.user.userID,
-                localDeviceID: session.localDeviceID, remoteDeviceID: revoked)
-            context.delete(session)
-        }
-        // Pending envelopes can contain the revoked recipient; stop replay until recomposed.
-        for item in try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).filter({
-            $0.ownerID == repository.user.id && $0.state != "sent"
-        }) { item.state = "failed"; item.attempts = 5 }
-        for item in try context.fetch(FetchDescriptor<V4PendingEvent>()).filter({
-            $0.ownerID == repository.user.id
-        }) { context.delete(item) }
     }
 }

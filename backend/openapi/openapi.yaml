@@ -195,7 +195,14 @@ paths:
   /friend/reject:
     post: {tags: [Friend], summary: 拒绝请求, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [requestID], properties: {requestID: {type: string, format: uuid}}}}}}, responses: {'204': {description: 已拒绝}}}
   /friend/{id}:
-    delete: {tags: [Friend], summary: 删除好友, parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}], responses: {'204': {description: 已删除}}}
+    delete:
+      tags: [Friend]
+      summary: 删除好友
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '204': {description: 已删除}
+        '404': {description: 好友关系不存在（not_found）}
+        '503': {description: 存储不可用或提交结果不确定（storage_unavailable），保留本地数据并重试}
   /friend/block:
     post: {tags: [Friend], summary: 屏蔽用户, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [userID], properties: {userID: {type: string, format: uuid}}}}}}, responses: {'204': {description: 已屏蔽}}}
   /conversations:
@@ -251,7 +258,7 @@ paths:
   /sync/ack:
     post: {tags: [Sync], summary: 确认最高连续已落盘序号, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [cursor], properties: {cursor: {type: integer, minimum: 0}}}}}}, responses: {'204': {description: 已确认}}}
   /files/upload/init:
-    post: {tags: [File], summary: 声明密文字节大小和 SHA-256, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ciphertextSize, ciphertextHash], properties: {ciphertextSize: {type: integer}, ciphertextHash: {type: string, contentEncoding: base64url}}}}}}, responses: {'201': {description: 附件 ID 与 uploadPath}}}
+    post: {tags: [File], summary: 声明密文字节大小和 SHA-256, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ciphertextSize, ciphertextHash], properties: {ciphertextSize: {type: integer, minimum: 1, maximum: 20971548}, ciphertextHash: {type: string, contentEncoding: base64url}}}}}}, responses: {'201': {description: 附件 ID 与 uploadPath}}}
   /files/{id}/upload:
     put: {tags: [File], summary: 上传密文字节, parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/octet-stream: {schema: {type: string, format: binary}}}}, responses: {'204': {description: 已上传}}}
   /files/upload/complete:

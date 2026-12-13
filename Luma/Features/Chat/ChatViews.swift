@@ -4,6 +4,7 @@ import UIKit
 import PhotosUI
 import UniformTypeIdentifiers
 import AVFoundation
+import ImageIO
 
 struct ChatListView: View {
     let user: User
@@ -12,35 +13,71 @@ struct ChatListView: View {
     @Query private var allFriends: [Friend]
     @Query private var allConversations: [Conversation]
     @Query private var presences: [UserPresence]
-    @Query(sort: \Message.timestamp, order: .reverse) private var allMessages: [Message]
+    @State private var latest: [UUID: Message] = [:]
+    @State private var changedChats: Set<UUID> = []
+
+    init(user: User) {
+        self.user = user
+        let ownerID = user.id
+        _allFriends = Query(filter: #Predicate { $0.ownerID == ownerID })
+        _allConversations = Query(filter: #Predicate { $0.ownerID == ownerID })
+    }
+
+    private func refreshSummaries(_ ids: Set<UUID>) {
+        guard !ids.isEmpty, security.activeUserID == user.userID else { return }
+        let owned = Set(allConversations.map(\.id))
+        do {
+            for id in ids.intersection(owned) { latest[id] = try viewModel.latestMessage(in: id) }
+        } catch {
+            for id in ids { latest[id] = nil }
+            errorMessage = LumaError.message(for: error)
+        }
+    }
+
     @State private var showingAdd = false
     @State private var showingSearch = false
     @State private var showingFavorites = false
     @State private var chatQuery = ""
     @State private var errorMessage: String?
 
-    private var friends: [Friend] { allFriends.filter { $0.ownerID == user.id } }
-    private var sortedFriends: [Friend] {
-        friends.sorted { left, right in
-            let a = allConversations.first { $0.ownerID == user.id && $0.friendID == left.id }
-            let b = allConversations.first { $0.ownerID == user.id && $0.friendID == right.id }
-            if (a?.isPinned ?? false) != (b?.isPinned ?? false) { return a?.isPinned ?? false }
-            return (lastMessage(for: left)?.timestamp ?? .distantPast) > (lastMessage(for: right)?.timestamp ?? .distantPast)
+    private struct ChatRow: Identifiable {
+        let friend: Friend
+        let conversation: Conversation?
+        let last: Message?
+        let isProtected: Bool
+        var id: UUID { friend.id }
+        var pinned: Bool { conversation?.isPinned == true }
+    }
+
+    private var chatRows: [ChatRow] {
+        var byFriend = [UUID: Conversation]()
+        for chat in allConversations where chat.ownerID == user.id && byFriend[chat.friendID] == nil {
+            byFriend[chat.friendID] = chat
+        }
+        let lockAll = security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats
+        return allFriends.filter { $0.ownerID == user.id }.map { friend in
+            let chat = byFriend[friend.id]
+            return ChatRow(friend: friend, conversation: chat, last: chat.flatMap { latest[$0.id] },
+                           isProtected: lockAll || chat?.requiresUnlock == true || chat?.requiresPrivacyShield == true)
+        }.sorted {
+            if $0.pinned != $1.pinned { return $0.pinned }
+            return ($0.last?.timestamp ?? .distantPast) > ($1.last?.timestamp ?? .distantPast)
         }
     }
-    private var visibleFriends: [Friend] {
-        guard !chatQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return sortedFriends }
-        return sortedFriends.filter { friend in
-            !isProtected(friend) && (security.friendDisplayName(friend, context: context)
-                .localizedStandardContains(chatQuery) || friend.userID.localizedStandardContains(chatQuery))
-        }
-    }
+
     private var viewModel: ChatViewModel { ChatViewModel(context: context, security: security) }
 
     var body: some View {
+        let onlineFriends = Set(presences.filter { $0.onlineStatus == .online }.map(\.friendID))
+        let rows = chatRows
+        let query = chatQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = query.isEmpty ? rows : rows.filter { row in
+            !row.isProtected && (security.friendDisplayName(row.friend, context: context)
+                .localizedStandardContains(query) || row.friend.userID.localizedStandardContains(query))
+        }
         NavigationStack {
             List {
-                if friends.isEmpty {
+                if rows.isEmpty {
                     ContentUnavailableView {
                         Label("开始聊天", systemImage: "message")
                     } description: {
@@ -49,7 +86,7 @@ struct ChatListView: View {
                         Button("添加好友") { showingAdd = true }
                             .buttonStyle(.borderedProminent)
                     }
-                } else if visibleFriends.isEmpty {
+                } else if visible.isEmpty {
                     ContentUnavailableView {
                         Label("没有找到聊天", systemImage: "magnifyingglass")
                     } description: {
@@ -58,40 +95,43 @@ struct ChatListView: View {
                         Button("清除搜索") { chatQuery = "" }
                     }
                 } else {
-                    ForEach(visibleFriends) { friend in
+                    ForEach(visible) { row in
+                        let friend = row.friend
+                        let profile = try? security.friendProfile(friend, context: context)
+                        let name = profile?.displayName ?? "资料不可读取"
                         NavigationLink {
                             ChatDetailView(user: user, friend: friend)
                         } label: {
                             HStack(alignment: .top, spacing: 12) {
-                                AvatarView(name: security.friendDisplayName(friend, context: context), imageData: security.friendAvatar(friend, context: context))
+                                AvatarView(name: name, imageData: profile?.avatar)
                                     .overlay(alignment: .bottomTrailing) {
-                                        if !isProtected(friend) && security.preferences.effectiveOnlineStatus &&
-                                            presences.first(where: { $0.friendID == friend.id })?.onlineStatus == .online {
+                                        if !row.isProtected && security.preferences.effectiveOnlineStatus &&
+                                            onlineFriends.contains(friend.id) && row.conversation?.remoteID == nil {
                                             Circle().fill(.green).frame(width: 11, height: 11).overlay(Circle().stroke(.background, lineWidth: 2))
                                                 .accessibilityLabel("在线 · 本地模拟")
                                         }
                                     }
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 5) {
-                                        Text(security.friendDisplayName(friend, context: context))
+                                        Text(name)
                                             .font(.headline).lineLimit(1)
-                                        if conversation(for: friend)?.isPinned == true {
+                                        if row.pinned {
                                             Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.tertiary)
                                                 .accessibilityLabel("已置顶")
                                         }
                                     }
-                                    Text(preview(for: friend))
+                                    Text(preview(for: row))
                                         .font(.subheadline)
-                                        .foregroundStyle(conversation(for: friend)?.draft != nil && !isProtected(friend) ? .blue : .secondary)
+                                        .foregroundStyle(row.conversation?.draft != nil && !row.isProtected && security.preferences.effectiveMessagePreviews ? .blue : .secondary)
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: 4)
                                 VStack(alignment: .trailing, spacing: 7) {
-                                    if let date = lastMessage(for: friend)?.timestamp {
+                                    if let date = row.last?.timestamp {
                                         Text(chatListTime(for: date))
                                             .font(.caption2).foregroundStyle(.secondary)
                                     }
-                                    if let count = conversation(for: friend)?.unreadCount, count > 0 {
+                                    if let count = row.conversation?.unreadCount, count > 0 {
                                         Text("\(count)").font(.caption2.bold()).foregroundStyle(.white)
                                             .padding(.horizontal, 7).padding(.vertical, 3).background(.blue, in: Capsule())
                                             .accessibilityLabel("\(count) 条未读")
@@ -101,7 +141,7 @@ struct ChatListView: View {
                             .padding(.vertical, 3)
                         }
                         .swipeActions(edge: .leading) {
-                            if let conversation = allConversations.first(where: { $0.ownerID == user.id && $0.friendID == friend.id }) {
+                            if let conversation = row.conversation {
                                 Button(conversation.isPinned == true ? "取消置顶" : "置顶") {
                                     do { try viewModel.setPinned(conversation.isPinned != true, for: conversation) }
                                     catch { errorMessage = LumaError.message(for: error) }
@@ -116,14 +156,26 @@ struct ChatListView: View {
                 }
             }
             .navigationTitle("聊天")
+            .onChange(of: Set(allConversations.map(\.id)), initial: true) { old, current in
+                latest = latest.filter { current.contains($0.key) }
+                refreshSummaries(old == current ? current : current.subtracting(old))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ModelContext.willSave, object: context)) { _ in
+                let changes = context.insertedModelsArray + context.changedModelsArray + context.deletedModelsArray
+                changedChats = Set(changes.compactMap { ($0 as? Message)?.conversationID })
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave, object: context)) { _ in
+                refreshSummaries(changedChats)
+                changedChats.removeAll()
+            }
             .searchable(text: $chatQuery, prompt: "搜索聊天")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     NavigationLink {
                         UserProfileView(user: user)
                     } label: {
-                        AvatarView(name: (try? security.userProfile(user, context: context).nickname) ?? user.userID,
-                                   imageData: try? security.userProfile(user, context: context).avatar, size: 30)
+                        let profile = try? security.userProfile(user, context: context)
+                        AvatarView(name: profile?.nickname ?? user.userID, imageData: profile?.avatar, size: 30)
                     }
                     .accessibilityLabel("个人资料")
                 }
@@ -135,28 +187,18 @@ struct ChatListView: View {
                     Button { showingAdd = true } label: { Label("新聊天", systemImage: "square.and.pencil") }
                 }
             }
-            .sheet(isPresented: $showingAdd) { AddFriendView(user: user) }
-            .sheet(isPresented: $showingSearch) { NavigationStack { LocalSearchView(user: user) } }
-            .sheet(isPresented: $showingFavorites) { NavigationStack { FavoriteMessagesView(user: user) } }
+            .protectedSheet(isPresented: $showingAdd) { AddFriendView(user: user) }
+            .protectedSheet(isPresented: $showingSearch) {
+                NavigationStack {
+                    LocalSearchView(user: user)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showingSearch = false } } }
+                }
+            }
+            .protectedSheet(isPresented: $showingFavorites) { NavigationStack { FavoriteMessagesView(user: user) } }
             .alert("操作失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("确认", role: .cancel) { errorMessage = nil }
             } message: { Text(errorMessage ?? "") }
         }
-    }
-
-    private func lastMessage(for friend: Friend) -> Message? {
-        guard let conversation = conversation(for: friend) else { return nil }
-        return allMessages.first { $0.conversationID == conversation.id && !$0.deleted }
-    }
-
-    private func conversation(for friend: Friend) -> Conversation? {
-        allConversations.first { $0.ownerID == user.id && $0.friendID == friend.id }
-    }
-
-    private func isProtected(_ friend: Friend) -> Bool {
-        guard let conversation = conversation(for: friend) else { return false }
-        return conversation.requiresUnlock == true || conversation.requiresPrivacyShield == true ||
-            (security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats)
     }
 
     private func chatListTime(for date: Date) -> String {
@@ -165,12 +207,12 @@ struct ChatListView: View {
         return date.formatted(.dateTime.month(.abbreviated).day())
     }
 
-    private func preview(for friend: Friend) -> String {
-        guard let conversation = conversation(for: friend) else { return "暂无消息" }
-        if isProtected(friend) { return "已保护的聊天" }
+    private func preview(for row: ChatRow) -> String {
+        guard let conversation = row.conversation else { return "暂无消息" }
+        if row.isProtected { return "已保护的聊天" }
         if !security.preferences.effectiveMessagePreviews { return "消息预览已关闭" }
         if conversation.draft != nil { return "草稿 · 已保存" }
-        guard let message = lastMessage(for: friend) else { return "暂无消息" }
+        guard let message = row.last, message.isContentAvailable else { return "暂无消息" }
         switch message.type {
         case .text: return viewModel.visibleContent(for: message)
         case .image: return "[图片]"
@@ -181,7 +223,32 @@ struct ChatListView: View {
 }
 
 struct ChatDetailView: View {
-    private struct ExpirationTaskID: Hashable { let date: Date?; let canView: Bool }
+    let user: User
+    let friend: Friend
+    @Query private var matches: [Conversation]
+    @State private var limit = 60
+
+    init(user: User, friend: Friend) {
+        self.user = user
+        self.friend = friend
+        let owner = user.id, peer = friend.id
+        _matches = Query(filter: #Predicate { $0.ownerID == owner && $0.friendID == peer })
+    }
+
+    var body: some View {
+        if let chat = matches.first {
+            ChatThread(user: user, friend: friend, chatID: chat.id, limit: limit) {
+                limit += 60
+            }
+            .id(chat.id)
+        } else {
+            ContentUnavailableView("聊天不可用", systemImage: "bubble.left",
+                                   description: Text("请返回好友列表确认联系人状态。"))
+        }
+    }
+}
+
+private struct ChatThread: View {
     let user: User
     let friend: Friend
     @Environment(\.modelContext) private var context
@@ -191,8 +258,27 @@ struct ChatDetailView: View {
     @Query private var conversations: [Conversation]
     @Query private var allFriends: [Friend]
     @Query private var presences: [UserPresence]
-    @Query(sort: \Message.timestamp) private var allMessages: [Message]
-    @Query private var allReactions: [Reaction]
+    @Query private var page: [Message]
+    let limit: Int
+    let loadOlder: () -> Void
+
+    init(user: User, friend: Friend, chatID: UUID, limit: Int, loadOlder: @escaping () -> Void) {
+        self.user = user
+        self.friend = friend
+        self.limit = limit
+        self.loadOlder = loadOlder
+        let ownerID = user.id, friendID = friend.id
+        _conversations = Query(filter: #Predicate { $0.ownerID == ownerID })
+        _allFriends = Query(filter: #Predicate { $0.ownerID == ownerID })
+        _presences = Query(filter: #Predicate { $0.friendID == friendID })
+        _outgoingItems = Query(filter: #Predicate { $0.ownerID == ownerID })
+        _pendingEvents = Query(filter: #Predicate { $0.ownerID == ownerID })
+        var fetch = FetchDescriptor<Message>(predicate: #Predicate {
+            $0.conversationID == chatID && (!$0.deletedLocally || $0.deletedForEveryone)
+        }, sortBy: [SortDescriptor(\.timestamp, order: .reverse), SortDescriptor(\.id, order: .reverse)])
+        fetch.fetchLimit = limit + 1
+        _page = Query(fetch)
+    }
     @Query private var outgoingItems: [OutgoingMessageQueueItem]
     @Query private var pendingEvents: [V4PendingEvent]
     @State private var draft = ""
@@ -213,8 +299,12 @@ struct ChatDetailView: View {
     @State private var typingStatus: TypingStatus = .idle
     @State private var draftLoaded = false
     @State private var onlineMode = false
-    @State private var sendingOnline = false
-    @State private var syncingOnline = false
+    @Environment(RemoteSyncScheduler.self) private var syncScheduler
+    @State private var savingDraft: Task<Void, Never>?
+    @State private var draftDirty = false
+    @State private var openingID: UUID?
+    @State private var initializedMode = false
+    @State private var visible = false
     @State private var selectedAttachmentPhoto: PhotosPickerItem?
     @State private var showingPhotoPicker = false
     @State private var importingAttachment: MessageType = .file
@@ -227,16 +317,17 @@ struct ChatDetailView: View {
 
     private var conversation: Conversation? { conversations.first { $0.ownerID == user.id && $0.friendID == friend.id } }
     private var messages: [Message] {
-        guard let conversation else { return [] }
-        return allMessages.filter { $0.conversationID == conversation.id && (!$0.deleted || $0.deletedForEveryone) }
+        page.prefix(limit).reversed().filter { $0.isContentAvailable || $0.deletedForEveryone }
     }
-    private var messageIDs: [UUID] { messages.map(\.id) }
     private var needsChatUnlock: Bool { conversation?.requiresUnlock == true || conversation?.requiresPrivacyShield == true || (security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats) }
     private var canViewChat: Bool { !needsChatUnlock || chatUnlocked }
+    private var chatActive: Bool {
+        visible && scenePhase == .active && security.phase == .unlocked && security.activeUserID == user.userID && canViewChat &&
+        !privacyShield.hidesContent(using: security.preferences)
+    }
     private var presence: UserPresence? { presences.first { $0.friendID == friend.id } }
-    private var nextExpiration: Date? { messages.compactMap(\.expiresAt).min() }
 
-    var body: some View {
+    private var conversationView: some View {
         Group {
             if canViewChat { chatContent }
             else { chatUnlockView }
@@ -245,58 +336,69 @@ struct ChatDetailView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button { if canViewChat { showingInfo = true } } label: {
+                    let profile = try? security.friendProfile(friend, context: context)
+                    let name = profile?.displayName ?? "资料不可读取"
                     HStack(spacing: 8) {
-                        AvatarView(name: security.friendDisplayName(friend, context: context), imageData: security.friendAvatar(friend, context: context), size: 30)
+                        AvatarView(name: name, imageData: profile?.avatar, size: 30)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(security.friendDisplayName(friend, context: context)).font(.headline).lineLimit(1)
-                            if typingStatus == .typing && canViewChat { Text("正在输入 · 本地演示").font(.caption2).foregroundStyle(.secondary) }
-                            else if canViewChat && security.preferences.effectiveOnlineStatus && presence?.onlineStatus == .online { Text("在线 · 本地模拟").font(.caption2).foregroundStyle(.green) }
-                            else if canViewChat && security.preferences.effectiveLastSeen && presence?.onlineStatus == .offline, let lastSeen = presence?.lastSeenAt { Text("最后在线 \(lastSeen, style: .relative) · 本地模拟").font(.caption2).foregroundStyle(.secondary) }
+                            Text(name).font(.headline).lineLimit(1)
+                            if !onlineMode && typingStatus == .typing && canViewChat { Text("正在输入 · 本地演示").font(.caption2).foregroundStyle(.secondary) }
+                            else if !onlineMode && canViewChat && security.preferences.effectiveOnlineStatus && presence?.onlineStatus == .online { Text("在线 · 本地模拟").font(.caption2).foregroundStyle(.green) }
+                            else if !onlineMode && canViewChat && security.preferences.effectiveLastSeen && presence?.onlineStatus == .offline, let lastSeen = presence?.lastSeenAt { Text("最后在线 \(lastSeen, style: .relative) · 本地模拟").font(.caption2).foregroundStyle(.secondary) }
                         }
                     }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("查看\(security.friendDisplayName(friend, context: context))的聊天详情")
+                .accessibilityHint("查看聊天详情")
             }
             ToolbarItem(placement: .topBarTrailing) {
                 if canViewChat {
                     Menu {
                         Button { showingInfo = true } label: { Label("聊天信息", systemImage: "info.circle") }
-                        if viewModel.onlineAvailable(for: user) {
-                            Button { onlineMode.toggle() } label: {
+                        if onlineMode || viewModel.onlineAvailable(for: user) {
+                            Button {
+                                replyTo = nil
+                                onlineMode.toggle()
+                            } label: {
                                 Label(onlineMode ? "切换到本地聊天" : "切换到在线密文聊天",
                                       systemImage: onlineMode ? "iphone" : "network.badge.shield.half.filled")
-                            }
-                            Button { Task { await syncOnline() } } label: {
+                            }.disabled(sendingAttachment)
+                        }
+                        if onlineMode {
+                            Button { syncScheduler.requestSync() } label: {
                                 Label("同步线上消息", systemImage: "arrow.clockwise")
-                            }.disabled(syncingOnline)
+                            }.disabled(syncScheduler.isSyncing)
                         }
                     } label: { Image(systemName: "info.circle") }
                 }
             }
         }
-        .sheet(isPresented: $showingActions) { AttachmentActionsView(onlineMode: onlineMode, onSimulate: { type in
+    }
+
+    private var attachmentPicker: some View {
+        conversationView
+        .protectedSheet(isPresented: $showingActions) { AttachmentActionsView(onlineMode: onlineMode, onSimulate: { type in
             showingActions = false
             addSimulated(type)
         }, onPick: { type in
             showingActions = false
             if type == .image { showingPhotoPicker = true }
             else { importingAttachment = type; showingFileImporter = true }
-        }, onUnavailable: { note in
-            showingActions = false
-            featureNote = note
         }) }
         .photosPicker(isPresented: $showingPhotoPicker, selection: $selectedAttachmentPhoto, matching: .images)
         .onChange(of: selectedAttachmentPhoto) { _, item in
-            guard let item else { return }
+            guard let item, !sendingAttachment, chatActive else { return }
+            let generation = security.authorizationGeneration
+            sendingAttachment = true
             Task {
+                defer { selectedAttachmentPhoto = nil; sendingAttachment = false }
                 do {
-                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                    guard let image = try await item.loadTransferable(type: ImportedPhoto.self),
+                          security.authorizationGeneration == generation else {
                         throw V4AttachmentError.invalidDescriptor
                     }
-                    try await sendAttachment(data, name: "image", type: .image)
-                } catch { featureNote = LumaError.message(for: error) }
-                selectedAttachmentPhoto = nil
+                    try sendAttachment(image.data, name: "image", type: .image)
+                } catch { if chatActive { featureNote = LumaError.message(for: error) } }
             }
         }
         .fileImporter(isPresented: $showingFileImporter,
@@ -305,35 +407,49 @@ struct ChatDetailView: View {
             switch result {
             case .failure(let error): featureNote = LumaError.message(for: error)
             case .success(let url):
+                guard !sendingAttachment, chatActive else { return }
+                let generation = security.authorizationGeneration
+                sendingAttachment = true
                 Task {
+                    defer { sendingAttachment = false }
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
                     do {
-                        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                        guard size <= 20 << 20 else { throw V4AttachmentError.tooLarge }
-                        try await sendAttachment(Data(contentsOf: url), name: url.lastPathComponent, type: type)
+                        let data = try await AttachmentReader.read(url)
+                        guard generation == security.authorizationGeneration else { return }
+                        try sendAttachment(data, name: url.lastPathComponent, type: type)
                     } catch { featureNote = LumaError.message(for: error) }
                 }
             }
         }
-        .sheet(item: $attachmentPreview) { AttachmentPreviewView(preview: $0) }
-        .sheet(isPresented: $showingInfo, onDismiss: {
+    }
+
+    private var chatSheets: some View {
+        attachmentPicker
+        .protectedSheet(item: $attachmentPreview) { AttachmentPreviewView(preview: $0) }
+        .protectedSheet(isPresented: $showingInfo, onDismiss: {
             if clearRequested { clearRequested = false; confirmingClear = true }
         }) { ChatInfoView(user: user, friend: friend, conversation: conversation,
-                         typingStatus: $typingStatus, onClear: { clearRequested = true }) }
-        .sheet(isPresented: $showingSecurity) {
+                         onlineMode: onlineMode, typingStatus: $typingStatus, onClear: { clearRequested = true }) }
+        .protectedSheet(isPresented: $showingSecurity) {
             ChatSecurityView(user: user, friend: friend, conversation: conversation, onlineMode: onlineMode)
         }
-        .sheet(item: $editing) { message in
+        .protectedSheet(item: $editing, onDismiss: { editText = "" }) { message in
             NavigationStack {
                 Form { TextField("编辑消息", text: $editText, axis: .vertical).lineLimit(3...8) }
                     .navigationTitle("编辑消息")
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("取消") { editing = nil } }
                         ToolbarItem(placement: .confirmationAction) { Button("保存") {
-                            if [3, 4].contains(message.transportEncryptionVersion ?? 0), let conversation {
+                            guard canMutate(message) else {
+                                editing = nil
+                                featureNote = "消息状态已变化，请稍后重试。"
+                                return
+                            }
+                            if message.transportEncryptionVersion == 4, let conversation {
+                                let text = editText
                                 Task {
-                                    do { try await viewModel.editOnlineText(editText, message: message, user: user,
+                                    do { try await viewModel.editOnlineText(text, message: message, user: user,
                                         friend: friend, conversation: conversation); editing = nil }
                                     catch { featureNote = LumaError.message(for: error) }
                                 }
@@ -345,7 +461,7 @@ struct ChatDetailView: View {
                     }
             }
         }
-        .sheet(item: $forwarding) { message in
+        .protectedSheet(item: $forwarding) { message in
             NavigationStack {
                 List {
                     ForEach(conversations.filter { $0.ownerID == user.id && $0.id != conversation?.id }) { target in
@@ -361,15 +477,23 @@ struct ChatDetailView: View {
                 .toolbar { Button("取消") { forwarding = nil } }
             }
         }
-        .confirmationDialog("删除消息", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
-            Button("仅从本机删除", role: .destructive) { delete(forEveryone: false) }
-            if deleting?.isMine == true {
-                Button([3, 4].contains(deleting?.transportEncryptionVersion ?? 0) ? "通知其他设备删除" : "在本机标记为已删除",
-                       role: .destructive) { delete(forEveryone: true) }
+    }
+
+    private var chatDialogs: some View {
+        chatSheets
+        .confirmationDialog("删除消息", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { message in
+            Button("仅从本机删除", role: .destructive) { delete(message, forEveryone: false) }
+            if message.isMine, canMutate(message) {
+                Button(message.transportEncryptionVersion == 4 ? "通知其他设备删除" : "在本机标记为已删除",
+                       role: .destructive) { delete(message, forEveryone: true) }
             }
-            Button("取消", role: .cancel) { deleting = nil }
-        } message: { Text([3, 4].contains(deleting?.transportEncryptionVersion ?? 0) ?
-                          "服务器将发送删除事件；已下载副本不能保证物理擦除。" : "当前仅清理此设备的数据，不会影响其他设备。") }
+            Button("取消", role: .cancel) { }
+        } message: { message in
+            Text(message.transportEncryptionVersion == 4 && message.isMine && canMutate(message)
+                ? "通知其他设备删除时，无法保证清除对方已下载的副本。" : "仅清理此设备的数据，不会影响其他设备。")
+        }
         .confirmationDialog("清空此设备上的聊天记录？", isPresented: $confirmingClear) {
             Button("清空聊天记录", role: .destructive) { clearLocalChat() }
             Button("取消", role: .cancel) { }
@@ -377,48 +501,55 @@ struct ChatDetailView: View {
         .alert("提示", isPresented: Binding(get: { featureNote != nil }, set: { if !$0 { featureNote = nil } })) {
             Button("确认", role: .cancel) { featureNote = nil }
         } message: { Text(featureNote ?? "") }
+    }
+
+    var body: some View {
+        chatDialogs
         .onAppear {
+            visible = true
             updateVisiblePrivacyShield()
-            if viewModel.onlineAvailable(for: user) && messages.contains(where: {
-                [3, 4].contains($0.transportEncryptionVersion ?? 0)
-            }) {
-                onlineMode = true
+            if !initializedMode, let conversation {
+                do { onlineMode = try conversation.remoteID != nil || viewModel.hasOnlineHistory(in: conversation.id) }
+                catch { onlineMode = true; featureNote = LumaError.message(for: error) }
+                initializedMode = true
             }
             loadDraftIfAllowed(); markVisibleRead()
         }
-        .onDisappear { privacyShield.setVisibleConversation(nil, protected: false) }
+        .onDisappear {
+            visible = false
+            persistDraft()
+            privacyShield.setVisibleConversation(nil, protected: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .willEndLumaAuthorization)) { _ in persistDraft() }
         .onChange(of: conversation?.requiresPrivacyShield) { _, _ in
-            chatUnlocked = false; draftLoaded = false; draft = ""; showingInfo = false
-            attachmentPreview = nil; updateVisiblePrivacyShield()
+            resetChatAccess()
+            updateVisiblePrivacyShield()
         }
-        .onChange(of: messages.count) { _, _ in markVisibleRead() }
-        .task(id: ExpirationTaskID(date: nextExpiration, canView: canViewChat)) {
-            guard canViewChat, let nextExpiration, let conversation else { return }
-            let delay = max(0, nextExpiration.timeIntervalSinceNow)
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            do { try viewModel.purgeExpired(conversation) }
-            catch { featureNote = LumaError.message(for: error) }
-        }
-        .onChange(of: draft) { _, value in
-            guard canViewChat, draftLoaded, let conversation else { return }
-            do { try viewModel.saveDraft(value, in: conversation) } catch { featureNote = LumaError.message(for: error) }
+        .onChange(of: conversation?.id) { _, _ in loadDraftIfAllowed() }
+        .onChange(of: messages.filter(\.isContentAvailable).map(\.id)) { _, ids in
+            if let preview = attachmentPreview, !ids.contains(preview.id) { attachmentPreview = nil }
+            if let replyTo, !replyTo.isContentAvailable { self.replyTo = nil }
+            if let editing, !editing.isContentAvailable { self.editing = nil; editText = "" }
+            if let forwarding, !forwarding.isContentAvailable { self.forwarding = nil }
+            markVisibleRead()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                chatUnlocked = false; draftLoaded = false; draft = ""
-                if needsChatUnlock { showingInfo = false; showingSecurity = false; attachmentPreview = nil }
+            if phase == .active {
+                loadDraftIfAllowed()
+                markVisibleRead()
+            } else {
+                resetChatAccess()
             }
         }
-        .onChange(of: conversation?.requiresUnlock) { _, _ in chatUnlocked = false; draftLoaded = false; draft = ""; closePrivateContent() }
-        .onChange(of: security.preferences.privacyModeEnabled) { _, _ in chatUnlocked = false; draftLoaded = false; draft = ""; closePrivateContent() }
-        .onChange(of: security.preferences.privacyModeLockChats) { _, _ in chatUnlocked = false; draftLoaded = false; draft = ""; closePrivateContent() }
-        .task(id: onlineMode) {
-            guard onlineMode else { return }
-            while !Task.isCancelled {
-                await syncOnline()
-                try? await Task.sleep(for: .seconds(10))
-            }
+        .onChange(of: privacyShield.isCaptured) { _, _ in
+            if privacyShield.hidesContent(using: security.preferences) { resetChatAccess() }
+            else { loadDraftIfAllowed(); markVisibleRead() }
+        }
+        .onChange(of: conversation?.requiresUnlock) { _, _ in resetChatAccess() }
+        .onChange(of: security.preferences.privacyModeEnabled) { _, _ in resetChatAccess() }
+        .onChange(of: security.preferences.privacyModeLockChats) { _, _ in resetChatAccess() }
+        .onChange(of: onlineMode) { _, enabled in
+            if enabled && chatActive { syncScheduler.requestSync() }
         }
     }
 
@@ -426,8 +557,27 @@ struct ChatDetailView: View {
         privacyShield.setVisibleConversation(conversation?.id, protected: conversation?.requiresPrivacyShield == true)
     }
 
-    private func closePrivateContent() {
-        if needsChatUnlock { showingInfo = false; showingSecurity = false; attachmentPreview = nil }
+    private func resetChatAccess() {
+        persistDraft()
+        chatUnlocked = false
+        chatPIN = ""
+        draftLoaded = false
+        draft = ""
+        openingID = nil
+        if needsChatUnlock || security.phase != .unlocked || scenePhase == .background {
+            editText = ""
+            editing = nil
+            forwarding = nil
+            replyTo = nil
+            attachmentPreview = nil
+            showingActions = false
+            showingInfo = false
+            showingSecurity = false
+            deleting = nil
+            clearRequested = false
+            confirmingClear = false
+        }
+        loadDraftIfAllowed()
     }
 
     private var chatUnlockView: some View {
@@ -440,7 +590,7 @@ struct ChatDetailView: View {
                 do { try security.verifyChatPIN(chatPIN); chatPIN = ""; chatUnlocked = true; loadDraftIfAllowed(); markVisibleRead() }
                 catch { featureNote = LumaError.message(for: error) }
             }.buttonStyle(.borderedProminent)
-            if security.canUseBiometrics() {
+            if security.preferences.faceIDEnabled && security.canUseBiometrics() {
                 Button("使用 Face ID") {
                     Task { do { try await security.verifyChatBiometrics(); chatUnlocked = true; loadDraftIfAllowed(); markVisibleRead() }
                            catch { featureNote = LumaError.message(for: error) } }
@@ -454,7 +604,7 @@ struct ChatDetailView: View {
             Button { showingSecurity = true } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "lock.shield")
-                    Text("隐私保护已开启")
+                    Text(onlineMode ? "在线聊天 · 隐私保护已开启" : "仅本机 · 隐私保护已开启")
                 }
             }
             .font(.caption)
@@ -469,98 +619,28 @@ struct ChatDetailView: View {
                     .padding(.horizontal)
             }
 
-            if syncingOnline {
+            if onlineMode && (outgoingItems.contains { $0.state == "recipientRevoked" } ||
+                             pendingEvents.contains { $0.nextAttemptAt == .distantFuture }) {
+                Label("部分请求包含已撤销设备，相关发送已暂停。请保留本机数据并核对其他设备的历史记录。", systemImage: "pause.circle")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+            } else if onlineMode, let syncError = syncScheduler.errorMessage {
+                Label(syncError, systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+            } else if onlineMode && syncScheduler.isSyncing {
                 ProgressView("正在同步消息")
                     .font(.footnote)
                     .padding(.horizontal)
             }
 
-            ScrollViewReader { proxy in ScrollView {
-                LazyVStack(spacing: 12) {
-                    if messages.isEmpty {
-                        ContentUnavailableView {
-                            Label("还没有消息", systemImage: "bubble.left.and.bubble.right")
-                        } description: {
-                            Text("发送一条消息，开始聊天。")
-                        } actions: {
-                            Button("输入消息") { composerFocused = true }
-                        }
-                            .padding(.top, 72)
-                    }
-                    ForEach(messages) { message in
-                        MessageRow(message: message,
-                                   content: message.deleted ? "消息已删除" : viewModel.visibleContent(for: message),
-                                   reactions: allReactions.filter { $0.messageID == message.id }.map(\.emoji),
-                                   showReadReceipts: security.preferences.readReceipts,
-                                   replyPreview: message.replyToID.map { id in
-                                       guard let original = messages.first(where: { $0.id == id }) else { return "原消息不可用" }
-                                       return original.deleted ? "原消息已删除" : viewModel.visibleContent(for: original)
-                                   },
-                                   onReplyTap: { if let id = message.replyToID { withAnimation { proxy.scrollTo(id, anchor: .center) } } },
-                                   onOpen: { Task {
-                                       do {
-                                           let result = try await viewModel.downloadOnlineAttachment(message, user: user)
-                                           attachmentPreview = AttachmentPreview(data: result.0, name: result.1, type: result.2)
-                                       } catch { featureNote = LumaError.message(for: error) }
-                                   } },
-                                   onRetry: { Task {
-                                       do { try await viewModel.retryFailedOnline(message.id, user: user) }
-                                       catch { featureNote = LumaError.message(for: error) }
-                                   } })
-                            .contextMenu {
-                                if !message.deleted {
-                                ForEach(["👍", "❤️", "😂", "‼️"], id: \.self) { emoji in
-                                    Button(emoji) {
-                                        if [3, 4].contains(message.transportEncryptionVersion ?? 0), let conversation {
-                                            Task {
-                                                do { try await viewModel.reactOnline(emoji, to: message, user: user,
-                                                    friend: friend, conversation: conversation) }
-                                                catch { featureNote = LumaError.message(for: error) }
-                                            }
-                                        } else {
-                                            do { try viewModel.react(emoji, to: message) }
-                                            catch { featureNote = LumaError.message(for: error) }
-                                        }
-                                    }
-                                }
-                                Button { replyTo = message; UIImpactFeedbackGenerator(style: .light).impactOccurred() } label: { Label("回复", systemImage: "arrowshape.turn.up.left") }
-                                if message.type == .text {
-                                    Button {
-                                        do {
-                                            UIPasteboard.general.setItems(
-                                                [[UTType.utf8PlainText.identifier: try viewModel.displayContent(for: message)]],
-                                                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-                                        }
-                                        catch { featureNote = LumaError.message(for: error) }
-                                    } label: { Label("复制", systemImage: "doc.on.doc") }
-                                }
-                                if message.type == .text && message.isMine {
-                                    Button { editing = message; editText = viewModel.visibleContent(for: message) } label: { Label("编辑", systemImage: "pencil") }
-                                }
-                                Button {
-                                    do { try viewModel.setFavorite(message.isFavorite != true, for: message) }
-                                    catch { featureNote = LumaError.message(for: error) }
-                                } label: { Label(message.isFavorite == true ? "取消收藏" : "收藏", systemImage: message.isFavorite == true ? "star.slash" : "star") }
-                                Button(role: .destructive) { deleting = message } label: { Label("删除", systemImage: "trash") }
-                                Menu { Button { forwarding = message } label: { Label("转发到本地聊天", systemImage: "arrowshape.turn.up.right") } }
-                                    label: { Label("更多", systemImage: "ellipsis") }
-                                }
-                            }
-                            .id(message.id)
-                            .transition(.opacity.combined(with: .move(edge: message.isMine ? .trailing : .leading)))
-                    }
-                }
-                .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: messageIDs)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            } }
-            .defaultScrollAnchor(.bottom)
-            .scrollDismissesKeyboard(.interactively)
+            if openingID != nil { ProgressView("正在读取附件").font(.footnote) }
+            timeline
 
             if let replyTo {
                 HStack {
                     Image(systemName: "arrowshape.turn.up.left")
-                    Text("回复：\(replyTo.deleted ? "原消息已删除" : viewModel.visibleContent(for: replyTo))").lineLimit(1)
+                    MessageBodyText(message: replyTo, viewModel: viewModel, quoted: true).lineLimit(1)
                     Spacer()
                     Button { self.replyTo = nil } label: { Image(systemName: "xmark.circle.fill") }
                 }
@@ -570,8 +650,10 @@ struct ChatDetailView: View {
             }
             HStack(alignment: .bottom, spacing: 10) {
                 Button { showingActions = true } label: { Image(systemName: "plus.circle.fill").font(.title2) }
+                    .disabled(sendingAttachment)
                     .accessibilityLabel("添加内容")
-                TextField("信息", text: $draft, axis: .vertical)
+                TextField(onlineMode ? "在线消息" : "本地消息", text: Binding(get: { draft }, set: updateDraft), axis: .vertical)
+                    .disabled(!draftLoaded)
                     .focused($composerFocused)
                     .lineLimit(1...5)
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -579,11 +661,15 @@ struct ChatDetailView: View {
                 if sendingAttachment {
                     ProgressView().accessibilityLabel("正在处理附件")
                 } else if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button { featureNote = "语音录制接口将在后续阶段接入。" } label: { Image(systemName: "waveform").font(.title3) }
-                        .accessibilityLabel("语音")
+                    if onlineMode {
+                        Button {
+                            importingAttachment = .voice
+                            showingFileImporter = true
+                        } label: { Image(systemName: "waveform").font(.title3) }
+                            .accessibilityLabel("选择语音文件")
+                    }
                 } else {
                     Button { sendText() } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
-                        .disabled(sendingOnline)
                         .accessibilityLabel("发送")
                 }
             }
@@ -593,67 +679,223 @@ struct ChatDetailView: View {
         }
     }
 
+    private var timeline: some View {
+        let loaded = messages
+        let byID = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 9) {
+                    if page.count > limit {
+                        Button("加载更早的消息") { loadOlder() }
+                            .font(.subheadline).padding(.vertical, 8)
+                    }
+                    if loaded.isEmpty {
+                        ContentUnavailableView {
+                            Label("还没有消息", systemImage: "bubble.left.and.bubble.right")
+                        } description: {
+                            Text(onlineMode ? "核对好友身份后即可发送在线消息。" : "本地聊天仅保存在这台设备。")
+                        } actions: {
+                            Button("输入消息") { composerFocused = true }
+                        }.padding(.top, 48)
+                    }
+                    ForEach(loaded) { message in
+                        MessageRow(message: message, viewModel: viewModel,
+                            quotedMessage: message.replyToID.flatMap { byID[$0] },
+                            showReadReceipts: security.preferences.readReceipts,
+                            onReplyTap: {
+                                guard let id = message.replyToID else { return }
+                                if byID[id] != nil {
+                                    withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(id, anchor: .center) }
+                                } else { featureNote = "原消息不在当前范围内，请加载更早的消息。" }
+                            },
+                            onOpen: { openAttachment(message) },
+                            onRetry: {
+                                Task {
+                                    do { try await viewModel.retryFailedOnline(message.id, user: user) }
+                                    catch { featureNote = LumaError.message(for: error) }
+                                }
+                            })
+                            .contextMenu { messageActions(for: message) }
+                            .id(message.id)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: loaded.last?.id) { _, id in
+                guard let id, loaded.last?.isMine == true else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    proxy.scrollTo(id, anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    private func openAttachment(_ message: Message) {
+        guard chatActive, openingID == nil else { return }
+        openingID = message.id
+        Task {
+            defer { openingID = nil }
+            do {
+                let result = try await viewModel.downloadOnlineAttachment(message, user: user)
+                guard chatActive, openingID == message.id, message.isContentAvailable else { return }
+                attachmentPreview = AttachmentPreview(id: message.id, data: result.0, name: result.1, type: result.2)
+            } catch { if chatActive { featureNote = LumaError.message(for: error) } }
+        }
+    }
+
+    private func isPending(_ message: Message) -> Bool {
+        outgoingItems.contains { $0.messageID == message.id } || pendingEvents.contains { $0.messageID == message.id }
+    }
+
+    private func canMutate(_ message: Message) -> Bool {
+        guard chatActive, message.isContentAvailable, !isPending(message) else { return false }
+        guard let version = message.transportEncryptionVersion else { return true }
+        return version == 4 && onlineMode && conversation?.remoteID != nil
+    }
+
+    @ViewBuilder
+    private func messageActions(for message: Message) -> some View {
+        if message.isContentAvailable {
+            if canMutate(message) {
+                ForEach(["👍", "❤️", "😂", "‼️"], id: \.self) { emoji in
+                    Button(emoji) { react(emoji, to: message) }
+                }
+            }
+            if !onlineMode {
+                Button {
+                    replyTo = message
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: { Label("回复", systemImage: "arrowshape.turn.up.left") }
+            }
+            if message.type == .text {
+                Button {
+                    do {
+                        UIPasteboard.general.setItems(
+                            [[UTType.utf8PlainText.identifier: try viewModel.displayContent(for: message)]],
+                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+                    } catch { featureNote = LumaError.message(for: error) }
+                } label: { Label("复制", systemImage: "doc.on.doc") }
+                if message.isMine && canMutate(message) {
+                    Button {
+                        do {
+                            editText = try viewModel.displayContent(for: message)
+                            editing = message
+                        } catch { featureNote = LumaError.message(for: error) }
+                    } label: { Label("编辑", systemImage: "pencil") }
+                }
+            }
+            Button {
+                do { try viewModel.setFavorite(message.isFavorite != true, for: message) }
+                catch { featureNote = LumaError.message(for: error) }
+            } label: {
+                Label(message.isFavorite == true ? "取消收藏" : "收藏",
+                      systemImage: message.isFavorite == true ? "star.slash" : "star")
+            }
+            Button(role: .destructive) { deleting = message } label: { Label("删除", systemImage: "trash") }
+                .disabled(isPending(message))
+            if message.type == .text {
+                Button { forwarding = message } label: { Label("转发到本地聊天", systemImage: "arrowshape.turn.up.right") }
+            }
+        }
+    }
+
+    private func react(_ emoji: String, to message: Message) {
+        guard canMutate(message), let conversation else { return }
+        if message.transportEncryptionVersion == 4 {
+            Task {
+                do { try await viewModel.reactOnline(emoji, to: message, user: user,
+                                                     friend: friend, conversation: conversation) }
+                catch { featureNote = LumaError.message(for: error) }
+            }
+        } else {
+            do { try viewModel.react(emoji, to: message) }
+            catch { featureNote = LumaError.message(for: error) }
+        }
+    }
+
+    private func updateDraft(_ text: String) {
+        guard chatActive, draftLoaded, conversation != nil else { return }
+        guard text != draft else { return }
+        draft = text
+        draftDirty = true
+        savingDraft?.cancel()
+        if text.isEmpty { persistDraft(); return }
+        savingDraft = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            persistDraft()
+        }
+    }
+
+    private func persistDraft() {
+        savingDraft?.cancel()
+        savingDraft = nil
+        guard draftDirty, draftLoaded, let conversation, security.phase == .unlocked,
+              security.activeUserID == user.userID else { return }
+        do {
+            try viewModel.saveDraft(draft, in: conversation)
+            draftDirty = false
+        } catch { featureNote = LumaError.message(for: error) }
+    }
+
     private func loadDraftIfAllowed() {
-        guard canViewChat, let conversation, !draftLoaded else { return }
+        guard chatActive, let conversation, !draftLoaded else { return }
         do { draft = try viewModel.draft(in: conversation); draftLoaded = true }
         catch { featureNote = LumaError.message(for: error) }
     }
 
     private func sendText() {
+        guard chatActive, draftLoaded else { return }
         if onlineMode {
             guard let conversation else { featureNote = "请先建立本地聊天"; return }
-            let text = draft
-            sendingOnline = true
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            Task {
-                defer { sendingOnline = false }
-                do {
-                    try await viewModel.sendOnlineText(text, user: user, friend: friend, conversation: conversation)
-                    if draft == text { draft = ""; replyTo = nil }
-                } catch { featureNote = LumaError.message(for: error) }
-            }
+            do {
+                try viewModel.sendOnlineText(draft, user: user, friend: friend, conversation: conversation)
+                savingDraft?.cancel()
+                draftDirty = false
+                draft = ""
+                replyTo = nil
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                syncScheduler.requestSync()
+            } catch { featureNote = LumaError.message(for: error) }
             return
         }
         do {
             if try viewModel.sendText(draft, in: conversation, replyingTo: replyTo) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                draft = ""; replyTo = nil
+                updateDraft(""); replyTo = nil
             }
         } catch { featureNote = LumaError.message(for: error) }
     }
 
-    private func syncOnline() async {
-        guard onlineMode, canViewChat, !syncingOnline else { return }
-        syncingOnline = true
-        defer { syncingOnline = false }
-        do { _ = try await viewModel.syncOnline(user: user) }
-        catch { featureNote = LumaError.message(for: error); onlineMode = false }
-    }
-
     private func addSimulated(_ type: MessageType) {
-        if onlineMode { featureNote = "在线附件尚未支持，未向服务器发送文件。"; return }
+        guard !onlineMode, chatActive else { return }
         do {
             try viewModel.sendPlaceholder(type, in: conversation)
         } catch { featureNote = LumaError.message(for: error) }
     }
 
-    private func sendAttachment(_ data: Data, name: String, type: MessageType) async throws {
-        guard onlineMode, canViewChat, let conversation else { throw V4AttachmentError.invalidDescriptor }
-        sendingAttachment = true
-        defer { sendingAttachment = false }
-        try await viewModel.sendOnlineAttachment(data, name: name, type: type,
+    private func sendAttachment(_ data: Data, name: String, type: MessageType) throws {
+        guard onlineMode, chatActive, let conversation else { throw V4AttachmentError.invalidDescriptor }
+        try viewModel.sendOnlineAttachment(data, name: name, type: type,
             user: user, friend: friend, conversation: conversation)
+        syncScheduler.requestSync()
     }
 
     private func clearLocalChat() {
-        let messageIDs = Set(messages.map(\.id))
+        guard chatActive, let conversation else { return }
+        let history: [Message]
+        do { history = try viewModel.history(in: conversation.id) }
+        catch { featureNote = LumaError.message(for: error); return }
+        let messageIDs = Set(history.map(\.id))
         guard !outgoingItems.contains(where: { messageIDs.contains($0.messageID) }),
               !pendingEvents.contains(where: { messageIDs.contains($0.messageID) }) else {
             featureNote = "仍有待同步内容，请等待发送完成后再清空本机记录。"
             return
         }
         do {
-            for message in messages {
+            for message in history {
                 if message.deleted {
                     // A remote deletion tombstone remains for sync, but clearing this device hides it.
                     message.deletedForEveryone = false
@@ -666,23 +908,24 @@ struct ChatDetailView: View {
         } catch { featureNote = LumaError.message(for: error) }
     }
 
-    private func delete(forEveryone: Bool) {
-        guard let deleting else { return }
-        if forEveryone && [3, 4].contains(deleting.transportEncryptionVersion ?? 0) {
+    private func delete(_ deleting: Message, forEveryone: Bool) {
+        guard chatActive, deleting.isContentAvailable, !isPending(deleting), !forEveryone || canMutate(deleting) else {
+            featureNote = "消息状态已变化，请稍后重试。"
+            return
+        }
+        if forEveryone && deleting.transportEncryptionVersion == 4 {
             Task {
                 do { try await viewModel.deleteOnline(deleting, user: user) }
                 catch { featureNote = LumaError.message(for: error) }
             }
-            self.deleting = nil
             return
         }
         do { try viewModel.delete(deleting, forEveryone: forEveryone) }
         catch { featureNote = LumaError.message(for: error) }
-        self.deleting = nil
     }
 
     private func markVisibleRead() {
-        guard canViewChat, let conversation else { return }
+        guard chatActive, let conversation else { return }
         if onlineMode {
             Task {
                 do { try await viewModel.markOnlineRead(conversation, user: user) }
@@ -691,72 +934,113 @@ struct ChatDetailView: View {
             return
         }
         do {
-            try viewModel.purgeExpired(conversation)
             try viewModel.markRead(conversation)
         } catch { featureNote = LumaError.message(for: error) }
     }
 }
 
+private struct ReactionSummary: View {
+    @Query private var reactions: [Reaction]
+
+    init(messageID: UUID) {
+        _reactions = Query(filter: #Predicate { $0.messageID == messageID })
+    }
+
+    var body: some View {
+        if !reactions.isEmpty {
+            let emoji = reactions.map(\.emoji)
+            Text(emoji.joined(separator: " "))
+                .font(.caption)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                .accessibilityLabel("回应：\(emoji.joined(separator: "、"))")
+        }
+    }
+}
+
+// Keep decryption outside the view that owns the changing composer and
+// action closures. SwiftData changes still invalidate the text itself.
+private struct MessageBodyText: View {
+    let message: Message
+    let viewModel: ChatViewModel
+    var quoted = false
+
+    var body: some View {
+        let value = message.isContentAvailable ? viewModel.visibleContent(for: message) : "原消息已删除"
+        Text(quoted ? "回复：\(value)" : value)
+    }
+}
+
 private struct MessageRow: View {
     let message: Message
-    let content: String
-    let reactions: [String]
+    let viewModel: ChatViewModel
+    let quotedMessage: Message?
     let showReadReceipts: Bool
-    let replyPreview: String?
     let onReplyTap: () -> Void
     let onOpen: () -> Void
     let onRetry: () -> Void
+
+    private var originalMessage: Message? {
+        if let quotedMessage { return quotedMessage }
+        guard let id = message.replyToID,
+              let original = try? viewModel.context.message(id: id),
+              original.conversationID == message.conversationID else { return nil }
+        return original
+    }
+
     var body: some View {
         HStack {
             if message.isMine { Spacer(minLength: 50) }
             VStack(alignment: message.isMine ? .trailing : .leading, spacing: 4) {
               VStack(alignment: .leading, spacing: 5) {
-                if !message.deleted, let origin = message.forwardedFrom { Text(origin).font(.caption2).opacity(0.8) }
-                if !message.deleted, let replyPreview {
+                if message.isContentAvailable, let origin = message.forwardedFrom { Text(origin).font(.caption2).opacity(0.8) }
+                if message.isContentAvailable, message.replyToID != nil {
                     Button(action: onReplyTap) {
                         HStack(spacing: 7) {
                             RoundedRectangle(cornerRadius: 2).frame(width: 3)
-                            Text("回复：\(replyPreview)").lineLimit(2).multilineTextAlignment(.leading)
+                            if let originalMessage {
+                                MessageBodyText(message: originalMessage, viewModel: viewModel, quoted: true)
+                                    .lineLimit(2).multilineTextAlignment(.leading)
+                            } else {
+                                Text("原消息不可用")
+                            }
                         }
                         .font(.caption)
                     }
                     .buttonStyle(.plain)
                     .opacity(0.8)
                 }
-                if message.deleted {
+                if !message.isContentAvailable {
                     Label("消息已删除", systemImage: "trash")
                 } else {
                 switch message.type {
-                case .text: Text(content)
+                case .text: MessageBodyText(message: message, viewModel: viewModel)
                 case .image:
                     if message.transportEncryptionVersion == 4 { Button(action: onOpen) { Label("打开图片", systemImage: "photo") } }
-                    else { Label(content, systemImage: "photo") }
+                    else { Label(viewModel.visibleContent(for: message), systemImage: "photo") }
                 case .file:
                     if message.transportEncryptionVersion == 4 { Button(action: onOpen) { Label("打开文件", systemImage: "doc") } }
-                    else { Label(content, systemImage: "doc") }
+                    else { Label(viewModel.visibleContent(for: message), systemImage: "doc") }
                 case .voice:
                     if message.transportEncryptionVersion == 4 { Button(action: onOpen) { Label("播放语音", systemImage: "waveform") } }
-                    else { Label(content, systemImage: "waveform") }
+                    else { Label(viewModel.visibleContent(for: message), systemImage: "waveform") }
                 }
                 }
-                if !message.deleted && message.editedAt != nil { Text("已编辑").font(.caption2).opacity(0.75) }
+                if message.isContentAvailable && message.editedAt != nil { Text("已编辑").font(.caption2).opacity(0.75) }
               }
               .font(.body)
               .padding(.horizontal, 14).padding(.vertical, 9)
               .foregroundStyle(message.isMine ? Color.white : Color.primary)
               .background(message.isMine ? Color.blue : Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 18))
-              if !message.deleted && !reactions.isEmpty {
-                  Text(reactions.joined(separator: " "))
-                      .font(.caption)
-                      .padding(.horizontal, 8).padding(.vertical, 3)
-                      .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
-                      .accessibilityLabel("回应：\(reactions.joined(separator: "、"))")
-              }
+              if message.isContentAvailable { ReactionSummary(messageID: message.id) }
               HStack(spacing: 5) {
                   Text(message.timestamp, format: .dateTime.hour().minute())
-                  if message.isMine && !message.deleted {
+                  if message.isMine && message.isContentAvailable {
+                      if message.transportEncryptionVersion == nil {
+                          Text("仅本机")
+                      } else {
                       switch message.deliveryStatus {
-                      case .sending: Text("发送中")
+                      case .sending: Text("待发送")
                       case .failed: Button("发送失败 · 重试", action: onRetry)
                       case .sent: Text("已发送")
                       case .delivered: Text("已送达")
@@ -764,6 +1048,7 @@ private struct MessageRow: View {
                           if showReadReceipts, let date = message.readAt {
                               Text("已读"); Text(date, format: .dateTime.hour().minute())
                           } else { Text("已发送") }
+                      }
                       }
                   }
               }
@@ -778,15 +1063,12 @@ private struct AttachmentActionsView: View {
     let onlineMode: Bool
     let onSimulate: (MessageType) -> Void
     let onPick: (MessageType) -> Void
-    let onUnavailable: (String) -> Void
     var body: some View {
         NavigationStack {
             List {
                 Button { onlineMode ? onPick(.image) : onSimulate(.image) } label: { Label("图片", systemImage: "photo") }
                 Button { onlineMode ? onPick(.file) : onSimulate(.file) } label: { Label("文件", systemImage: "doc") }
-                Button { onUnavailable("相机接口将在后续阶段接入。") } label: { Label("相机", systemImage: "camera") }
                 Button { onlineMode ? onPick(.voice) : onSimulate(.voice) } label: { Label("语音", systemImage: "waveform") }
-                Button { onUnavailable("可在设置中开启本机阅后即焚；当前不向其他设备发送销毁指令。") } label: { Label("阅后即焚", systemImage: "flame") }
             }
             .navigationTitle("添加内容")
             .navigationBarTitleDisplayMode(.inline)
@@ -797,8 +1079,18 @@ private struct AttachmentActionsView: View {
     }
 }
 
+private struct ImportedPhoto: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { file in
+            ImportedPhoto(data: try await AttachmentReader.read(file.file))
+        }
+    }
+}
+
 private struct AttachmentPreview: Identifiable {
-    let id = UUID()
+    let id: UUID
     let data: Data
     let name: String
     let type: MessageType
@@ -822,6 +1114,9 @@ private struct AttachmentPreviewView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var exporting = false
     @State private var imageZoomed = false
+    @State private var thumbnail: UIImage?
+    @State private var decoding = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var player: AVAudioPlayer?
     @State private var errorMessage: String?
 
@@ -830,23 +1125,26 @@ private struct AttachmentPreviewView: View {
             Group {
                 switch preview.type {
                 case .image:
-                    if let image = UIImage(data: preview.data) {
+                    if let image = thumbnail {
                         ScrollView([.horizontal, .vertical]) {
                             Image(uiImage: image)
                                 .resizable().scaledToFit()
                                 .scaleEffect(imageZoomed ? 1.6 : 1)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .onTapGesture { withAnimation(.smooth(duration: 0.25)) { imageZoomed.toggle() } }
-                                .accessibilityHint("轻点放大或缩小图片")
+                                .onTapGesture { toggleZoom() }
+                                .accessibilityLabel(imageZoomed ? "缩小图片" : "放大图片")
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction { toggleZoom() }
                         }
-                    } else { ContentUnavailableView("图片无法显示", systemImage: "photo.badge.exclamationmark") }
+                    } else if decoding { ProgressView("正在读取图片") }
+                    else { ContentUnavailableView("图片无法显示", systemImage: "photo.badge.exclamationmark") }
                 case .voice:
                     VStack(spacing: 16) {
                         Image(systemName: "waveform").font(.largeTitle)
                         Button("播放语音") {
                             do {
                                 player = try AVAudioPlayer(data: preview.data)
-                                player?.play()
+                                if player?.play() != true { errorMessage = "语音文件无法播放。" }
                             } catch { errorMessage = "语音文件无法播放。" }
                         }
                     }
@@ -871,17 +1169,40 @@ private struct AttachmentPreviewView: View {
                       defaultFilename: preview.name) { result in
             if case .failure = result { errorMessage = "导出失败。" }
         }
-        .onDisappear { player?.stop(); player = nil; imageZoomed = false }
+        .task(id: preview.id) {
+            guard preview.type == .image else { return }
+            let image = await Self.downsample(preview.data)
+            guard !Task.isCancelled else { return }
+            thumbnail = image
+            decoding = false
+        }
+        .onDisappear { player?.stop(); player = nil; imageZoomed = false; thumbnail = nil }
         .alert("附件", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("确认", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
     }
+    private func toggleZoom() {
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) { imageZoomed.toggle() }
+    }
+
+    nonisolated private static func downsample(_ data: Data) async -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: 2048
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
 }
 
 private struct ChatInfoView: View {
     let user: User
     let friend: Friend
     let conversation: Conversation?
+    let onlineMode: Bool
     @Binding var typingStatus: TypingStatus
     let onClear: () -> Void
     @Environment(\.modelContext) private var context
@@ -938,8 +1259,10 @@ private struct ChatInfoView: View {
                         Text("清空仅作用于本机，不会撤回其他设备已收到的消息。")
                     }
                 }
-                Section("本地演示") {
-                    Toggle("正在输入状态", isOn: Binding(get: { typingStatus == .typing }, set: { typingStatus = $0 ? .typing : .idle }))
+                if !onlineMode {
+                    Section("本地演示") {
+                        Toggle("正在输入状态", isOn: Binding(get: { typingStatus == .typing }, set: { typingStatus = $0 ? .typing : .idle }))
+                    }
                 }
             }
             .navigationTitle("聊天详情")
@@ -961,13 +1284,22 @@ private struct ChatAttachmentsView: View {
     @Environment(\.modelContext) private var context
     @Environment(SecurityManager.self) private var security
     @Environment(\.dismiss) private var dismiss
-    @Query(sort: \Message.timestamp, order: .reverse) private var allMessages: [Message]
+    @Query private var allMessages: [Message]
+
+    init(user: User, conversation: Conversation) {
+        self.user = user
+        self.conversation = conversation
+        let chatID = conversation.id
+        _allMessages = Query(filter: #Predicate { $0.conversationID == chatID && !$0.deletedLocally },
+                             sort: \Message.timestamp, order: .reverse)
+    }
     @State private var preview: AttachmentPreview?
+    @Environment(\.scenePhase) private var scenePhase
     @State private var loadingID: UUID?
     @State private var errorMessage: String?
 
     private var attachments: [Message] {
-        allMessages.filter { $0.conversationID == conversation.id && !$0.deleted && $0.type != .text }
+        allMessages.filter { $0.conversationID == conversation.id && $0.isContentAvailable && $0.type != .text }
     }
 
     var body: some View {
@@ -990,7 +1322,9 @@ private struct ChatAttachmentsView: View {
                         do {
                             let result = try await ChatViewModel(context: context, security: security)
                                 .downloadOnlineAttachment(message, user: user)
-                            preview = AttachmentPreview(data: result.0, name: result.1, type: result.2)
+                            guard loadingID == message.id, scenePhase == .active, security.phase == .unlocked,
+                                  security.activeUserID == user.userID, message.isContentAvailable else { return }
+                            preview = AttachmentPreview(id: message.id, data: result.0, name: result.1, type: result.2)
                         } catch { errorMessage = LumaError.message(for: error) }
                     }
                 } label: {
@@ -1013,7 +1347,14 @@ private struct ChatAttachmentsView: View {
             }
         }
         .navigationTitle("媒体与文件")
-        .sheet(item: $preview) { AttachmentPreviewView(preview: $0) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { preview = nil; loadingID = nil }
+        }
+        .onDisappear { loadingID = nil }
+        .onChange(of: attachments.map(\.id)) { _, ids in
+            if let preview, !ids.contains(preview.id) { self.preview = nil }
+        }
+        .protectedSheet(item: $preview) { AttachmentPreviewView(preview: $0) }
         .alert("附件无法打开", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("确认", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
@@ -1071,74 +1412,146 @@ private struct ChatSecurityView: View {
 
 private struct LocalSearchView: View {
     let user: User
-    var conversationID: UUID? = nil
+    let conversationID: UUID?
     @Environment(\.modelContext) private var context
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(SecurityManager.self) private var security
     @Query private var friends: [Friend]
     @Query private var conversations: [Conversation]
     @State private var query = ""
+    @State private var request: UUID?
     @State private var results: [LocalSearchResult] = []
     @State private var isSearching = false
     @State private var errorMessage: String?
 
+    init(user: User, conversationID: UUID? = nil) {
+        self.user = user
+        self.conversationID = conversationID
+        let ownerID = user.id
+        _friends = Query(filter: #Predicate { $0.ownerID == ownerID })
+        _conversations = Query(filter: #Predicate { $0.ownerID == ownerID })
+    }
+
+    private var allowed: Bool {
+        scenePhase == .active && security.phase == .unlocked && security.activeUserID == user.userID &&
+            !(security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats)
+    }
+
+    private var rows: [(result: LocalSearchResult, friend: Friend)] {
+        guard allowed, !results.isEmpty else { return [] }
+        let contacts = Dictionary(uniqueKeysWithValues: friends.map { ($0.id, $0) })
+        let chats = Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
+        let hiddenFriends = Set(conversations.filter {
+            $0.requiresUnlock == true || $0.requiresPrivacyShield == true
+        }.map(\.friendID))
+        return results.compactMap { result in
+            if let expiry = result.expiresAt, expiry <= .now { return nil }
+            if let id = result.conversationID {
+                guard let chat = chats[id], chat.requiresUnlock != true, chat.requiresPrivacyShield != true,
+                      let friend = contacts[chat.friendID] else { return nil }
+                return (result, friend)
+            }
+            guard !hiddenFriends.contains(result.sourceID), let friend = contacts[result.sourceID] else { return nil }
+            return (result, friend)
+        }
+    }
+
     var body: some View {
+        let visible = rows
         List {
-            if query.isEmpty {
+            if !allowed {
+                ContentUnavailableView("搜索已暂停", systemImage: "lock", description: Text("受保护的内容不会出现在搜索结果中。"))
+            } else if request == nil {
                 ContentUnavailableView("本地搜索", systemImage: "magnifyingglass", description:
-                    Text(conversationID == nil ? "搜索消息、文件名和好友备注。索引仅加密保存在本机。" : "搜索这段聊天的消息与文件。"))
+                    Text(conversationID == nil ? "输入关键词并按搜索，查找本机消息、文件名和好友备注。" : "输入关键词并按搜索，查找这段聊天的消息与文件。"))
             } else if isSearching {
                 ProgressView("正在搜索")
-            } else if results.isEmpty {
+            } else if visible.isEmpty {
                 ContentUnavailableView {
                     Label("没有找到结果", systemImage: "magnifyingglass")
                 } description: {
                     Text("试试其他关键词。受保护的聊天不会出现在结果中。")
                 } actions: {
-                    Button("清除搜索") { query = ""; results = [] }
+                    Button("清除搜索") { query = "" }
                 }
             } else {
-                ForEach(results) { result in
-                    if let friend = friend(for: result) {
-                        NavigationLink {
-                            ChatDetailView(user: user, friend: friend)
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(result.preview).lineLimit(2)
-                                Text(result.kind == "friend" ? "好友备注" : result.kind == "file" ? "文件名" : "消息")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
+                ForEach(visible, id: \.result.id) { row in
+                    NavigationLink {
+                        ChatDetailView(user: user, friend: row.friend)
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(row.result.preview).lineLimit(2)
+                            Text(row.result.kind == "friend" ? "好友备注" : row.result.kind == "file" ? "文件名" : "消息")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                }
+                if results.count == SearchIndexService.resultLimit {
+                    Text("最多显示 \(SearchIndexService.resultLimit) 条结果，请缩小搜索范围。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
         }
         .searchable(text: $query, prompt: "搜索本机内容")
-        .onChange(of: query) { _, _ in results = [] }
-        .onSubmit(of: .search) { performSearch() }
+        .onChange(of: query) { _, _ in reset() }
+        .onChange(of: allowed) { _, value in if !value { query = ""; reset() } }
+        .onDisappear { query = ""; reset() }
+        .onSubmit(of: .search) { submit() }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.willSave, object: context)) { _ in
+            guard request != nil else { return }
+            // Invalidate plaintext before an edit, purge or privacy change can leave a stale result.
+            let changes = context.changedModelsArray + context.deletedModelsArray
+            let sources = Set(results.map(\.sourceID))
+            let messages = Set(results.compactMap(\.messageID))
+            let chats = Set(results.compactMap(\.conversationID))
+            if changes.contains(where: { model in
+                if let message = model as? Message { return isSearching || messages.contains(message.id) }
+                if let chat = model as? Conversation { return isSearching || chats.contains(chat.id) || sources.contains(chat.friendID) }
+                if let friend = model as? Friend { return isSearching || sources.contains(friend.id) }
+                if let item = model as? Attachment { return isSearching || sources.contains(item.id) }
+                return false
+            }) || (isSearching && context.insertedModelsArray.contains { $0 is Friend || $0 is Message || $0 is Conversation }) {
+                submit()
+            }
+        }
+        .task(id: request) { await performSearch() }
+        .task(id: results.compactMap(\.expiresAt).min()) {
+            guard let next = results.compactMap(\.expiresAt).min() else { return }
+            do { try await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow))) }
+            catch { return }
+            results.removeAll { ($0.expiresAt ?? .distantFuture) <= .now }
+        }
         .navigationTitle(conversationID == nil ? "本地搜索" : "搜索聊天")
         .alert("搜索失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("确认", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
     }
 
-    private func friend(for result: LocalSearchResult) -> Friend? {
-        if result.kind == "friend" { return friends.first { $0.id == result.sourceID && $0.ownerID == user.id } }
-        guard let conversationID = result.conversationID,
-              let conversation = conversations.first(where: { $0.id == conversationID && $0.ownerID == user.id }) else { return nil }
-        return friends.first { $0.id == conversation.friendID }
+    private func reset() {
+        request = nil
+        isSearching = false
+        results = []
     }
 
-    private func performSearch() {
-        let submittedQuery = query
+    private func submit() {
+        reset()
+        guard allowed, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        request = UUID()
         isSearching = true
-        Task { @MainActor in
-            await Task.yield()
-            guard query == submittedQuery else { isSearching = false; return }
-            defer { isSearching = false }
-            do {
-                let found = try ChatViewModel(context: context, security: security).search(submittedQuery, for: user)
-                results = conversationID.map { id in found.filter { $0.conversationID == id } } ?? found
-            } catch { errorMessage = LumaError.message(for: error) }
+    }
+
+    private func performSearch() async {
+        guard let token = request, allowed else { return }
+        do {
+            let found = try await ChatViewModel(context: context, security: security)
+                .search(query, for: user, conversationID: conversationID)
+            guard request == token, allowed, !Task.isCancelled else { return }
+            results = found
+            isSearching = false
+        } catch {
+            guard request == token, allowed, !Task.isCancelled else { return }
+            reset()
+            errorMessage = LumaError.message(for: error)
         }
     }
 }
@@ -1150,17 +1563,19 @@ private struct FavoriteMessagesView: View {
     @Environment(\.dismiss) private var dismiss
     @Query private var friends: [Friend]
     @Query private var conversations: [Conversation]
-    @Query(sort: \Message.timestamp, order: .reverse) private var messages: [Message]
+    @Query(filter: #Predicate<Message> { $0.isFavorite == true && !$0.deletedLocally },
+           sort: \Message.timestamp, order: .reverse) private var messages: [Message]
     private var favorites: [Message] {
         let lockAll = security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats
         let ids = Set(conversations.filter {
             $0.ownerID == user.id && $0.requiresPrivacyShield != true && $0.requiresUnlock != true && !lockAll
         }.map(\.id))
-        return messages.filter { ids.contains($0.conversationID) && $0.isFavorite == true && !$0.deleted }
+        return messages.filter { ids.contains($0.conversationID) && $0.isFavorite == true && $0.isContentAvailable }
     }
     var body: some View {
         List {
-            if favorites.isEmpty {
+            let visible = favorites
+            if visible.isEmpty {
                 ContentUnavailableView {
                     Label("还没有收藏消息", systemImage: "star")
                 } description: {
@@ -1169,7 +1584,7 @@ private struct FavoriteMessagesView: View {
                     Button("返回聊天") { dismiss() }
                 }
             }
-            ForEach(favorites) { message in
+            ForEach(visible) { message in
                 if let conversation = conversations.first(where: { $0.id == message.conversationID }),
                    let friend = friends.first(where: { $0.id == conversation.friendID }) {
                     NavigationLink {
@@ -1177,15 +1592,14 @@ private struct FavoriteMessagesView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(security.friendDisplayName(friend, context: context)).font(.caption).foregroundStyle(.secondary)
-                            Text(conversation.requiresUnlock == true ||
-                                 (security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats)
-                                 ? "已锁定的聊天" : ChatViewModel(context: context, security: security).visibleContent(for: message))
+                            Text(ChatViewModel(context: context, security: security).visibleContent(for: message))
                                 .lineLimit(2)
                         }
                     }
                 }
             }
         }.navigationTitle("收藏消息")
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
     }
 }
 
@@ -1201,6 +1615,8 @@ private struct FavoriteMessagesView: View {
     return NavigationStack { ChatDetailView(user: user, friend: friend) }
         .modelContainer(container)
         .environment(SecurityManager())
+        .environment(PrivacyShieldManager())
+        .environment(RemoteSyncScheduler())
         .preferredColorScheme(.dark)
         .environment(\.dynamicTypeSize, .accessibility1)
 }

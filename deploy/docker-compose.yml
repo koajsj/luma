@@ -39,7 +39,6 @@ services:
     command: ["/app/luma", "migrate"]
     restart: "no"
     environment:
-      LUMA_ALLOW_INSECURE_LOCAL: "true"
       DATABASE_URL: "postgres://luma:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/luma?sslmode=disable"
       LUMA_USERID_HMAC_SECRET: ${LUMA_USERID_HMAC_SECRET:?Set the persistent HMAC secret}
       MIGRATIONS_DIR: /app/migrations

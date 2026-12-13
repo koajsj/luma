@@ -1,13 +1,13 @@
 package file
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
@@ -15,9 +15,25 @@ import (
 
 // Storage contains opaque ciphertext bytes only. Authorization stays in Service.
 type Storage interface {
-	Put(context.Context, string, []byte) error
+	Check(context.Context) error
+	newUpload() (*stagedUpload, error)
+	publish(context.Context, string, *stagedUpload, int64) error
 	Open(context.Context, string) (io.ReadCloser, error)
 	Delete(context.Context, string) error
+}
+
+type stagedUpload struct {
+	*os.File
+	path string // nonempty only while a local temporary name still exists
+}
+
+func (u *stagedUpload) discard() {
+	if u.File != nil {
+		_ = u.Close()
+	}
+	if u.path != "" {
+		_ = os.Remove(u.path)
+	}
 }
 
 type S3Storage struct {
@@ -25,11 +41,30 @@ type S3Storage struct {
 	Bucket string
 }
 
-func (s S3Storage) Put(ctx context.Context, key string, data []byte) error {
-	_, err := s.Client.PutObject(ctx, s.Bucket, key, bytes.NewReader(data), int64(len(data)),
-		minio.PutObjectOptions{ContentType: "application/octet-stream"})
+// A private, seekable file lets us authenticate the full upload before
+// publishing anything, without holding an attachment-sized heap buffer.
+func (s S3Storage) newUpload() (*stagedUpload, error) {
+	f, err := os.CreateTemp("", ".luma-upload-*")
+	if err != nil {
+		return nil, err
+	}
+	// The S3 client only needs the descriptor. Unlink even if the process dies.
+	if err = os.Remove(f.Name()); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &stagedUpload{File: f}, nil
+}
+
+func (s S3Storage) publish(ctx context.Context, key string, f *stagedUpload, size int64) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := s.Client.PutObject(ctx, s.Bucket, key, f.File, size,
+		minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
 	return err
 }
+
 func (s S3Storage) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	object, err := s.Client.GetObject(ctx, s.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
@@ -59,7 +94,7 @@ func (s S3Storage) Check(ctx context.Context) error {
 type LocalStorage struct{ Root string }
 
 func (s LocalStorage) Check(_ context.Context) error {
-	f, err := os.CreateTemp(filepath.Join(s.Root, "ciphertext"), ".ready-*")
+	f, err := os.CreateTemp(s.stagingDir(), ".upload-ready-*")
 	if err != nil {
 		return err
 	}
@@ -77,13 +112,20 @@ func NewLocalStorage(root string) (LocalStorage, error) {
 		return LocalStorage{}, errors.New("LOCAL_STORAGE_DIR must be absolute")
 	}
 	root = filepath.Clean(root)
-	if err := os.MkdirAll(filepath.Join(root, "ciphertext"), 0700); err != nil {
-		return LocalStorage{}, err
+	local := LocalStorage{Root: root}
+	for _, dir := range []string{filepath.Join(root, "ciphertext"), local.stagingDir()} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return LocalStorage{}, err
+		}
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return LocalStorage{}, errors.New("invalid ciphertext storage directory")
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			return LocalStorage{}, err
+		}
 	}
-	if err := os.Chmod(filepath.Join(root, "ciphertext"), 0700); err != nil {
-		return LocalStorage{}, err
-	}
-	return LocalStorage{Root: root}, nil
+	return local, nil
 }
 
 func (s LocalStorage) path(key string) (string, error) {
@@ -98,36 +140,100 @@ func (s LocalStorage) path(key string) (string, error) {
 	return filepath.Join(s.Root, "ciphertext", id.String()), nil
 }
 
-func (s LocalStorage) Put(_ context.Context, key string, data []byte) error {
+// Keep staging on the same filesystem as the atomic rename destination,
+// outside the object namespace and covered by the backup's .upload-* exclusion.
+func (s LocalStorage) stagingDir() string {
+	return filepath.Join(s.Root, "ciphertext", ".upload-staging")
+}
+
+func (s LocalStorage) discardAbandonedUploads(ctx context.Context) error {
+	d, err := os.Open(s.stagingDir())
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	// Uploads time out after five minutes. Only remove our own abandoned
+	// ciphertext files, never a committed object or an unrelated directory.
+	cutoff := time.Now().Add(-15 * time.Minute)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := d.ReadDir(128)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, ent := range entries {
+			if !strings.HasPrefix(ent.Name(), ".upload-") || !ent.Type().IsRegular() {
+				continue
+			}
+			info, err := ent.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+				if err := os.Remove(filepath.Join(d.Name(), ent.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+		}
+	}
+}
+
+func (s LocalStorage) newUpload() (*stagedUpload, error) {
+	f, err := os.CreateTemp(s.stagingDir(), ".upload-*")
+	if err != nil {
+		return nil, err
+	}
+	return &stagedUpload{File: f, path: f.Name()}, nil
+}
+
+func (s LocalStorage) publish(ctx context.Context, key string, f *stagedUpload, _ int64) error {
 	path, err := s.path(key)
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".upload-*")
-	if err != nil {
+	if err = f.Sync(); err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(data)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	f.File = nil
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = os.Rename(f.path, path); err != nil {
+		return err
+	}
+	f.path = ""
+	return nil
 }
+
+func (s LocalStorage) Put(ctx context.Context, key string, data []byte) error {
+	f, err := s.newUpload()
+	if err != nil {
+		return err
+	}
+	defer f.discard()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	return s.publish(ctx, key, f, int64(len(data)))
+}
+
 func (s LocalStorage) Open(_ context.Context, key string) (io.ReadCloser, error) {
 	path, err := s.path(key)
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(path)
+	return os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 }
 func (s LocalStorage) Delete(_ context.Context, key string) error {
 	path, err := s.path(key)

@@ -7,47 +7,137 @@ struct LocalSearchResult: Identifiable {
     let kind: String
     let preview: String
     let conversationID: UUID?
+    var expiresAt: Date?
+    var messageID: UUID?
 }
 
-/// An encrypted, rebuildable local index. Search scans decrypted index entries only while unlocked.
+/// Interactive searches read authorized encrypted sources directly. Rebuilding a
+/// persistent index is an explicit maintenance operation, never a query side effect.
 @MainActor
 struct SearchIndexService {
     let context: ModelContext
     let encryption: EncryptionService
     var sessions: SessionManager? = nil
 
-    func rebuild(for user: User, lockAllChats: Bool = false) throws {
-        let store = MessageStore(context: context, encryption: encryption, sessions: sessions)
-        let metadata = PrivateMetadataStore(context: context, encryption: encryption)
-        let conversations = try context.fetch(FetchDescriptor<Conversation>()).filter { $0.ownerID == user.id }
-        let conversationIDs = Set(conversations.filter { !($0.requiresUnlock ?? false) && !($0.requiresPrivacyShield ?? false) && !lockAllChats }.map(\.id))
-        let messages = try context.fetch(FetchDescriptor<Message>()).filter { conversationIDs.contains($0.conversationID) && !$0.deleted }
-        let messageIDs = Set(messages.map(\.id))
-        let attachments = try context.fetch(FetchDescriptor<Attachment>()).filter { messageIDs.contains($0.messageID) }
-        let friends = try context.fetch(FetchDescriptor<Friend>()).filter { $0.ownerID == user.id }
-        let existing = try context.fetch(FetchDescriptor<SearchIndexEntry>()).filter { $0.ownerID == user.id }
+    static let resultLimit = 100
+    private static let batchSize = 48
 
+    private struct Scope {
+        let ownerID: UUID
+        let chats: [UUID]
+        let hiddenFriends: Set<UUID>
+        let includeFriends: Bool
+    }
+
+    private func scope(for ownerID: UUID, conversationID: UUID?, locked: Bool) throws -> Scope {
+        let chats = try context.fetch(FetchDescriptor<Conversation>(
+            predicate: #Predicate { $0.ownerID == ownerID }))
+        let hidden = chats.filter { $0.requiresPrivacyShield == true || $0.requiresUnlock == true }
+        let visible = chats.filter {
+            !locked && $0.requiresPrivacyShield != true && $0.requiresUnlock != true &&
+                (conversationID == nil || $0.id == conversationID)
+        }
+        return Scope(ownerID: ownerID, chats: visible.map(\.id), hiddenFriends: Set(hidden.map(\.friendID)),
+                     includeFriends: !locked && conversationID == nil)
+    }
+
+    private struct Cursor {
+        var friends: Bool
+        var offset = 0
+        var finished = false
+    }
+
+    /// Neither loaded models nor full decrypted bodies are retained between pages.
+    private func readPage(_ scope: Scope, cursor: inout Cursor,
+                          visit: (String, UUID, String, Message?) throws -> Void) throws {
+        let metadata = PrivateMetadataStore(context: context, encryption: encryption)
+        if cursor.friends {
+            let ownerID = scope.ownerID
+            var fetch = FetchDescriptor<Friend>(predicate: #Predicate { $0.ownerID == ownerID },
+                                                sortBy: [SortDescriptor(\.id)])
+            fetch.fetchLimit = Self.batchSize
+            fetch.fetchOffset = cursor.offset
+            let friends = try context.fetch(fetch)
+            for friend in friends where !scope.hiddenFriends.contains(friend.id) {
+                let profile = try metadata.profile(for: friend)
+                try visit("\(friend.userID) \(profile.nickname) \(profile.remark)", friend.id, "friend", nil)
+            }
+            cursor.friends = friends.count == Self.batchSize
+            cursor.offset = cursor.friends ? cursor.offset + friends.count : 0
+            return
+        }
+
+        let chats = scope.chats
+        guard !chats.isEmpty else { cursor.finished = true; return }
+        var fetch = FetchDescriptor<Message>(predicate: #Predicate {
+            chats.contains($0.conversationID) && !$0.deletedLocally
+        }, sortBy: [SortDescriptor(\.timestamp, order: .reverse), SortDescriptor(\.id)])
+        fetch.fetchLimit = Self.batchSize
+        fetch.fetchOffset = cursor.offset
+        let page = try context.fetch(fetch)
+        cursor.offset += page.count
+        cursor.finished = page.count < Self.batchSize
+        let messages = page.filter(\.isContentAvailable)
+        let attachmentMessageIDs = messages.filter { $0.type != .text }.map(\.id)
+        var names: [UUID: [Attachment]] = [:]
+        if !attachmentMessageIDs.isEmpty {
+            let items = try context.fetch(FetchDescriptor<Attachment>(predicate: #Predicate {
+                attachmentMessageIDs.contains($0.messageID)
+            }))
+            names = Dictionary(grouping: items, by: \.messageID)
+        }
+        let store = MessageStore(context: context, encryption: encryption, sessions: sessions)
+        for message in messages {
+            if message.type == .text || (message.type == .file && names[message.id] == nil) {
+                try visit(try store.displayContent(for: message), message.id, "message", message)
+            }
+            for attachment in names[message.id] ?? [] {
+                try visit(try metadata.attachmentMetadata(for: attachment).name, attachment.id, "file", message)
+            }
+        }
+    }
+
+    func searchCurrent(_ rawQuery: String, for user: User, conversationID: UUID?,
+                       checkAccess: () throws -> Void) async throws -> [LocalSearchResult] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        try checkAccess()
+        let scope = try scope(for: user.id, conversationID: conversationID, locked: false)
+        var cursor = Cursor(friends: scope.includeFriends)
+        var results: [LocalSearchResult] = []
+        while !cursor.finished && results.count < Self.resultLimit {
+            await Task.yield()
+            try Task.checkCancellation()
+            try checkAccess()
+            try readPage(scope, cursor: &cursor) { text, sourceID, kind, message in
+                guard results.count < Self.resultLimit,
+                      let match = text.range(of: query, options: [.caseInsensitive], locale: .current) else { return }
+                let start = text.index(match.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
+                let preview = (start == text.startIndex ? "" : "…") + String(text[start...].prefix(160))
+                results.append(LocalSearchResult(id: UUID(), sourceID: sourceID, kind: kind, preview: preview,
+                                                 conversationID: message?.conversationID, expiresAt: message?.expiresAt,
+                                                 messageID: message?.id))
+            }
+        }
+        return results
+    }
+
+    func rebuild(for user: User, lockAllChats: Bool = false) throws {
+        let ownerID = user.id
+        let scope = try scope(for: ownerID, conversationID: nil, locked: lockAllChats)
+        var cursor = Cursor(friends: scope.includeFriends)
         var entries: [SearchIndexEntry] = []
-        func add(_ text: String, sourceID: UUID, kind: String) throws {
-            guard !text.isEmpty else { return }
-            let binding = Data("luma-index-v1|\(user.id.uuidString)|\(sourceID.uuidString)|\(kind)".utf8)
-            let bytes = try encryption.encrypt(Data(text.utf8), authenticatedData: binding).bytes
-            entries.append(SearchIndexEntry(ownerID: user.id, sourceID: sourceID, kind: kind, encryptedText: bytes))
+        while !cursor.finished {
+            try readPage(scope, cursor: &cursor) { text, sourceID, kind, _ in
+                guard !text.isEmpty else { return }
+                let binding = Data("luma-index-v1|\(ownerID.uuidString)|\(sourceID.uuidString)|\(kind)".utf8)
+                let bytes = try encryption.encrypt(Data(text.utf8), authenticatedData: binding).bytes
+                entries.append(SearchIndexEntry(ownerID: ownerID, sourceID: sourceID, kind: kind, encryptedText: bytes))
+            }
         }
-        for message in messages where message.type == .text || message.type == .file {
-            try add(try store.displayContent(for: message), sourceID: message.id, kind: "message")
+        for item in try context.fetch(FetchDescriptor<SearchIndexEntry>(predicate: #Predicate { $0.ownerID == ownerID })) {
+            context.delete(item)
         }
-        for attachment in attachments {
-            try add(try metadata.attachmentMetadata(for: attachment).name, sourceID: attachment.id, kind: "file")
-        }
-        let shieldedFriendIDs = Set(conversations.filter {
-            $0.requiresPrivacyShield == true || $0.requiresUnlock == true || lockAllChats
-        }.map(\.friendID))
-        for friend in friends where !shieldedFriendIDs.contains(friend.id) {
-            let profile = try metadata.profile(for: friend)
-            try add("\(friend.userID) \(profile.nickname) \(profile.remark)", sourceID: friend.id, kind: "friend")
-        }
-        for item in existing { context.delete(item) }
         for item in entries { context.insert(item) }
         try context.save()
     }
@@ -55,26 +145,24 @@ struct SearchIndexService {
     func search(_ rawQuery: String, for user: User) throws -> [LocalSearchResult] {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).localizedLowercase
         guard !query.isEmpty else { return [] }
-        let entries = try context.fetch(FetchDescriptor<SearchIndexEntry>()).filter { $0.ownerID == user.id }
-        let conversations = try context.fetch(FetchDescriptor<Conversation>()).filter { $0.ownerID == user.id }
-        let conversationIDs = Set(conversations.map(\.id))
-        let messages = try context.fetch(FetchDescriptor<Message>()).filter {
-            conversationIDs.contains($0.conversationID) && !$0.deleted
-        }.reduce(into: [UUID: Message]()) { $0[$1.id] = $1 }
-        let attachments = try context.fetch(FetchDescriptor<Attachment>()).filter {
-            messages[$0.messageID] != nil
-        }.reduce(into: [UUID: Attachment]()) { $0[$1.id] = $1 }
-        let friendIDs = Set(try context.fetch(FetchDescriptor<Friend>())
-            .filter { $0.ownerID == user.id }.map(\.id))
-        let hiddenConversationIDs = Set(conversations.filter { $0.requiresPrivacyShield == true || $0.requiresUnlock == true }.map(\.id))
-        let hiddenFriendIDs = Set(conversations.filter {
-            $0.requiresPrivacyShield == true || $0.requiresUnlock == true
-        }.map(\.friendID))
+        let ownerID = user.id
+        let scope = try scope(for: ownerID, conversationID: nil, locked: false)
+        let entries = try context.fetch(FetchDescriptor<SearchIndexEntry>(predicate: #Predicate { $0.ownerID == ownerID }))
+        let chats = scope.chats
+        let messages = try context.fetch(FetchDescriptor<Message>(predicate: #Predicate {
+            chats.contains($0.conversationID) && !$0.deletedLocally
+        })).filter(\.isContentAvailable).reduce(into: [UUID: Message]()) { $0[$1.id] = $1 }
+        let files = messages.values.filter { $0.type != .text }.map(\.id)
+        let attachments = try context.fetch(FetchDescriptor<Attachment>(predicate: #Predicate {
+            files.contains($0.messageID)
+        })).reduce(into: [UUID: Attachment]()) { $0[$1.id] = $1 }
+        let friendIDs = Set(try context.fetch(FetchDescriptor<Friend>(
+            predicate: #Predicate { $0.ownerID == ownerID })).map(\.id))
         return try entries.compactMap { entry in
             let conversationID: UUID?
             switch entry.kind {
             case "friend":
-                guard friendIDs.contains(entry.sourceID), !hiddenFriendIDs.contains(entry.sourceID) else { return nil }
+                guard friendIDs.contains(entry.sourceID), !scope.hiddenFriends.contains(entry.sourceID) else { return nil }
                 conversationID = nil
             case "message":
                 guard let message = messages[entry.sourceID] else { return nil }
@@ -85,7 +173,6 @@ struct SearchIndexService {
                 conversationID = message.conversationID
             default: return nil
             }
-            if let conversationID, hiddenConversationIDs.contains(conversationID) { return nil }
             let binding = Data("luma-index-v1|\(user.id.uuidString)|\(entry.sourceID.uuidString)|\(entry.kind)".utf8)
             let data = try encryption.decrypt(EncryptedData(bytes: entry.encryptedText), authenticatedData: binding)
             guard let text = String(data: data, encoding: .utf8) else { throw EncryptionError.invalidText }

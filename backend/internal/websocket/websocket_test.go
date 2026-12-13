@@ -19,7 +19,9 @@ func TestDisconnectClosesRevokedDeviceSocket(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			hub := New(nil, nil)
+			finished := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(finished)
 				hub.Serve(w, r.WithContext(middleware.WithIdentity(r.Context(), middleware.Identity{DeviceID: "revoked"})))
 			}))
 			defer server.Close()
@@ -55,6 +57,17 @@ func TestDisconnectClosesRevokedDeviceSocket(t *testing.T) {
 				t.Fatal("revoked socket stayed open")
 			} else if flood && !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
 				t.Fatalf("flood was not explicitly rejected: %v", err)
+			}
+			select {
+			case <-finished:
+			case <-time.After(2 * time.Second):
+				t.Fatal("socket handler did not finish")
+			}
+			hub.mu.Lock()
+			_, retained := hub.clients["revoked"]
+			hub.mu.Unlock()
+			if retained {
+				t.Fatal("hub retained a device with no connections")
 			}
 		})
 	}

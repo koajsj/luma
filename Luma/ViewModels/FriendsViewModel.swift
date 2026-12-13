@@ -21,11 +21,23 @@ struct FriendsViewModel {
     }
 
     func removeRemoteFriendIfNeeded(_ friend: Friend, security: SecurityManager) async throws {
-        guard let remoteUserID = friend.remoteUserID,
-              let userID = try? security.currentUserID(),
-              let registration = try RemoteSessionStore().registration(for: userID) else { return }
+        let userID = try security.currentUserID()
+        guard let owner = try LocalRepository(context: context).user(userID),
+              owner.id == friend.ownerID else { throw MessageStoreError.locked }
+        guard let remoteUserID = friend.remoteUserID else { return }
+        guard let registration = try RemoteSessionStore().registration(for: userID) else { throw RemoteError.unregistered }
         let client = try RemoteAPIClient(baseURL: registration.baseURL, userID: userID)
-        do { try await RemoteAccountRepository(client: client).removeFriend(backendUserID: remoteUserID) }
-        catch RemoteError.server(404, _) { /* Already removed remotely. */ }
+        let repository = RemoteMessageRepository(context: context, user: owner, security: security,
+                                                 client: client, registration: registration)
+        let generation = security.authorizationGeneration
+        func checkRemoval() throws {
+            guard generation == security.authorizationGeneration else { throw MessageStoreError.locked }
+            try repository.requireSettledPeer(friend, remoteID: remoteUserID)
+        }
+        do {
+            try await RemoteAccountRepository(client: client).removeFriend(
+                backendUserID: remoteUserID, beforeTransmission: checkRemoval)
+        } catch RemoteError.server(404, "not_found") { /* Already removed remotely. */ }
+        try checkRemoval()
     }
 }

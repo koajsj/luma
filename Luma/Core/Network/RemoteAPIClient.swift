@@ -5,7 +5,6 @@ import Security
 enum RemoteError: LocalizedError {
     case invalidURL, insecureURL, unregistered, invalidResponse, authenticationExpired, deviceRevoked
     case server(Int, String)
-    case onlineMessagesUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -17,8 +16,7 @@ enum RemoteError: LocalizedError {
         case .deviceRevoked: "此设备已从服务器撤销，在线会话已清除"
         case .server(426, _): "当前版本无法继续在线同步，请更新 Luma 后重试"
         case .server(409, "v4_prekeys_exhausted"): "对方设备的一次性安全密钥已用完，请对方打开 Luma 后重试"
-        case let .server(code, reason): "服务器请求失败（\(code)：\(reason)）"
-        case .onlineMessagesUnavailable: "线上消息协议尚未完成，不能发送本机密文"
+        case .server: LumaError.network.localizedDescription
         }
     }
 }
@@ -80,6 +78,7 @@ struct RemoteSessionStore {
     func clearTokens(for userID: String) throws {
         try keychain.save(Data(UUID().uuidString.utf8), account: "remote.auth-generation.\(userID)")
         try keychain.delete("remote.tokens.\(userID)")
+        NotificationCenter.default.post(name: .remoteLoginChanged, object: userID)
     }
 
     func revocationPending(for userID: String) throws -> Bool {
@@ -151,6 +150,26 @@ private actor RemoteTokenRefreshCoordinator {
     }
 }
 
+/// Signed requests and their bodies must never be replayed to redirect destinations.
+private final class APIRequestPolicy: NSObject, URLSessionDownloadDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        let limit = Int64(V4AttachmentCrypto.maxCiphertextSize)
+        if totalBytesWritten > limit || totalBytesExpectedToWrite > limit { downloadTask.cancel() }
+    }
+
+    // Async download(for:) hands ownership of the temporary ciphertext URL to its caller.
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
+}
+
 /// All requests use URLSession's normal TLS validation; no certificate bypass is installed.
 final class RemoteAPIClient {
     static let ephemeralSession: URLSession = {
@@ -158,7 +177,7 @@ final class RemoteAPIClient {
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: configuration)
+        return URLSession(configuration: configuration, delegate: APIRequestPolicy(), delegateQueue: nil)
     }()
 
     let baseURL: URL
@@ -208,6 +227,25 @@ final class RemoteAPIClient {
     @MainActor
     private func perform(_ request: URLRequest, authenticated: Bool) async throws -> Data {
         let (data, response) = try await session.data(for: request)
+        return try validate(data, response: response, request: request, authenticated: authenticated)
+    }
+
+    @MainActor
+    func downloadCiphertext(id: UUID, beforeTransmission: @MainActor () throws -> Void) async throws -> EncryptedData {
+        var request = try makeRequest("GET", path: "/files/\(id.uuidString.lowercased())/content",
+                                      body: nil, contentType: "application/octet-stream", extraHeaders: [:])
+        try authorize(&request, token: try await validTokens().accessToken)
+        try Task.checkCancellation()
+        try beforeTransmission()
+        let (file, response) = try await session.download(for: request, delegate: APIRequestPolicy())
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Task.checkCancellation()
+        let bytes = try await AttachmentReader.read(file, limit: V4AttachmentCrypto.maxCiphertextSize)
+        return EncryptedData(bytes: try validate(bytes, response: response, request: request, authenticated: true))
+    }
+
+    @MainActor
+    private func validate(_ data: Data, response: URLResponse, request: URLRequest, authenticated: Bool) throws -> Data {
         guard let http = response as? HTTPURLResponse else { throw RemoteError.invalidResponse }
         if http.statusCode == 401 && authenticated {
             if case .server(_, "device_revoked") = Self.serverError(http.statusCode, data: data) {
@@ -235,8 +273,13 @@ final class RemoteAPIClient {
 
     func authenticatedWebSocketRequest() async throws -> URLRequest {
         var request = try makeRequest("GET", path: "/ws", body: nil, contentType: "application/json", extraHeaders: [:])
-        try authorize(&request, token: try await validTokens().accessToken)
-        guard var components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false) else { throw RemoteError.invalidURL }
+        // Only the HTTP sync path refreshes credentials and handles device revocation.
+        guard let tokens = try store.tokens(for: userID), tokens.expiresAt > Date().addingTimeInterval(30) else {
+            throw RemoteError.authenticationExpired
+        }
+        try Task.checkCancellation()
+        try authorize(&request, token: tokens.accessToken)
+        guard let url = request.url, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw RemoteError.invalidURL }
         components.scheme = components.scheme == "https" ? "wss" : "ws"
         request.url = components.url
         return request

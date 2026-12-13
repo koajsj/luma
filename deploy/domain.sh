@@ -4,6 +4,7 @@ umask 077
 source "$(dirname "$0")/lib.sh"
 require_install
 lock_operation
+require_no_incomplete_restore
 domain=${1:-}
 if [[ -z "$domain" ]]; then
     ( : </dev/tty ) 2>/dev/null || die '请提供新域名。'
@@ -24,8 +25,12 @@ domain_cleanup() {
            compose config --quiet && resume_services && health >/dev/null; then
             printf '新域名未生效；旧配置与服务已恢复并通过健康检查。\n' >&2
         else
-            compose stop backend caddy || true
-            printf '旧配置或服务恢复失败；已停止对外服务。原配置副本保留在 %s，请检查 luma status 和 Caddy 日志。\n' "$old" >&2
+            if compose stop backend caddy; then
+                printf '恢复失败，已停止对外服务。\n' >&2
+            else
+                printf '恢复和停机均失败，服务状态未知，请立即人工检查。\n' >&2
+            fi
+            printf '原配置副本保留在 %s，请检查 luma status 和 Caddy 日志。\n' "$old" >&2
             recovery_failed=1
             result=1
         fi

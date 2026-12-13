@@ -2,10 +2,13 @@ import Foundation
 import SwiftData
 
 enum OutgoingQueueError: LocalizedError {
-    case missing, identityChanged
+    case missing, identityChanged, recipientRevoked, readPaused, unconfirmed
     var errorDescription: String? {
         switch self {
         case .missing: "待发请求已不存在，请复制消息内容后重新发送"
+        case .unconfirmed: "与该好友的加密请求尚未确认，暂时无法更改身份或移除好友。请保留本机数据并核对同步状态。"
+        case .readPaused: "已读回执已关闭。未确认的回执包含首次握手，相关发送已暂停。重新开启后将重试原回执。"
+        case .recipientRevoked: "原请求包含已撤销设备，无法重试。请先核对其他设备的消息状态。"
         case .identityChanged: "好友身份密钥已变化，请重新核对后重新发送消息"
         }
     }
@@ -30,6 +33,10 @@ struct OutgoingMessageQueue {
         return item
     }
 
+    func requestBytes(_ item: OutgoingMessageQueueItem) throws -> Data {
+        try encryption.decrypt(EncryptedData(bytes: item.encryptedRequest), authenticatedData: binding(item))
+    }
+
     func drain(validate: ((OutgoingMessageQueueItem) async throws -> Void)? = nil,
                checkAccess: ((OutgoingMessageQueueItem) throws -> Void)? = nil,
                prepare: (OutgoingMessageQueueItem, Data) async throws -> Data,
@@ -38,23 +45,37 @@ struct OutgoingMessageQueue {
         guard !Self.draining.contains(backendDeviceID) else { return }
         Self.draining.insert(backendDeviceID)
         defer { Self.draining.remove(backendDeviceID) }
-        let items = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).filter {
-            $0.ownerID == ownerID && $0.backendDeviceID == backendDeviceID &&
-            $0.state != "sent"
-        }.sorted { $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt < $1.createdAt }
-        for item in items {
+        let owner = ownerID, device = backendDeviceID
+        // Older clients could stop between the acknowledged save and removal.
+        let acknowledged = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>(predicate: #Predicate {
+            $0.ownerID == owner && $0.backendDeviceID == device && $0.state == "sent"
+        }))
+        if !acknowledged.isEmpty {
+            for item in acknowledged { context.delete(item) }
+            try context.save()
+        }
+        var head = FetchDescriptor<OutgoingMessageQueueItem>(predicate: #Predicate {
+            $0.ownerID == owner && $0.backendDeviceID == device && ($0.state == "pending" || $0.state == "sending" || $0.state == "failed")
+        }, sortBy: [SortDescriptor(\.createdAt), SortDescriptor(\.id)])
+        head.fetchLimit = 1
+        // Never hold a list of SwiftData objects over a suspension: account or
+        // device cleanup may remove later rows while this request is in flight.
+        while let item = try context.fetch(head).first {
+            try Task.checkCancellation()
             // Do not let a later message overtake one waiting for its retry window.
-            guard item.attempts < maxAttempts, item.nextAttemptAt <= .now else { return }
+            guard item.state == "pending" || item.state == "sending",
+                  item.attempts < maxAttempts, item.nextAttemptAt <= .now else { return }
             let itemID = item.id, messageID = item.messageID
-            func requireCurrentItem() throws {
-                guard let current = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).first(where: {
-                    $0.id == itemID && $0.ownerID == ownerID && $0.backendDeviceID == backendDeviceID
-                }), try context.fetch(FetchDescriptor<Message>()).contains(where: {
-                    $0.id == messageID
-                }) else { throw OutgoingQueueError.missing }
+            func requireCurrentItem(onFailure: Error? = nil) throws {
+                guard let current = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>(
+                    predicate: #Predicate { $0.id == itemID && $0.ownerID == owner && $0.backendDeviceID == device }
+                )).first, try context.message(id: messageID) != nil else { throw OutgoingQueueError.missing }
                 guard current.state != "identityChanged" else { throw OutgoingQueueError.identityChanged }
+                guard current.state == "pending" || current.state == "sending", current.attempts < maxAttempts else {
+                    throw onFailure ?? OutgoingQueueError.missing
+                }
             }
-            guard let message = try context.fetch(FetchDescriptor<Message>()).first(where: { $0.id == item.messageID }) else {
+            guard let message = try context.message(id: messageID) else {
                 // A crypto journal may still refer to this exact request. Cleanup
                 // must resolve it; a retry must not silently discard the only outbox.
                 throw OutgoingQueueError.missing
@@ -62,7 +83,7 @@ struct OutgoingMessageQueue {
             do {
                 var body: Data
                 do {
-                    body = try encryption.decrypt(EncryptedData(bytes: item.encryptedRequest), authenticatedData: binding(item))
+                    body = try requestBytes(item)
                 } catch {
                     // A damaged request cannot become valid through network retries.
                     item.attempts = maxAttempts
@@ -94,21 +115,25 @@ struct OutgoingMessageQueue {
                 }
                 try requireCurrentItem()
                 try checkAccess?(item)
-                guard item.state == "sending", item.attempts < maxAttempts else { throw OutgoingQueueError.missing }
+                guard item.state == "sending" else { throw OutgoingQueueError.missing }
                 // Sync can deliver a receipt before the original HTTP response.
                 if message.deliveryStatus == .sending || message.deliveryStatus == .failed {
                     message.deliveryStatus = .sent
                 }
-                item.state = "sent"
-                try context.save()
                 context.delete(item)
-                try context.save()
+                do { try context.save() }
+                catch { context.rollback(); throw error }
             } catch {
                 // Cleanup, identity changes or logout may have occurred during I/O.
                 // Do not resurrect deleted models or mark old requests successful.
-                try requireCurrentItem()
+                try requireCurrentItem(onFailure: error)
                 try checkAccess?(item)
-                if item.state == "failed" || item.state == "identityChanged" { throw error }
+                if case OutgoingQueueError.recipientRevoked = error {
+                    item.state = "failed"
+                    message.deliveryStatus = .failed
+                    try context.save()
+                    throw error
+                }
                 if (error as? V4VaultError) == .pendingOperation {
                     // A receiving transaction must finish first; this is not a failed
                     // delivery attempt and must not exhaust the network retry budget.
@@ -141,15 +166,15 @@ struct OutgoingMessageQueue {
     }
 
     func retryFailed(messageID: UUID) throws {
-        if try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).contains(where: {
-            $0.ownerID == ownerID && $0.backendDeviceID == backendDeviceID &&
-            $0.messageID == messageID && $0.state == "identityChanged"
-        }) { throw OutgoingQueueError.identityChanged }
-        guard let item = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).first(where: {
-            $0.ownerID == ownerID && $0.backendDeviceID == backendDeviceID && $0.messageID == messageID && $0.state == "failed"
-        }) else { throw OutgoingQueueError.missing }
+        let owner = ownerID, device = backendDeviceID
+        let items = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>(predicate: #Predicate {
+            $0.ownerID == owner && $0.backendDeviceID == device && $0.messageID == messageID
+        }))
+        if items.contains(where: { $0.state == "recipientRevoked" }) { throw OutgoingQueueError.recipientRevoked }
+        if items.contains(where: { $0.state == "identityChanged" }) { throw OutgoingQueueError.identityChanged }
+        guard let item = items.first(where: { $0.state == "failed" }) else { throw OutgoingQueueError.missing }
         item.attempts = 0; item.state = "pending"; item.nextAttemptAt = .now
-        if let message = try context.fetch(FetchDescriptor<Message>()).first(where: { $0.id == messageID }) {
+        if let message = try context.message(id: messageID) {
             message.deliveryStatus = .sending
         }
         try context.save()

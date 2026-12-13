@@ -1,6 +1,6 @@
 import Foundation
 
-/// Explicit local simulator. A future remote provider must authenticate peers and events first.
+/// Explicit local simulator. Online events are authenticated by RemoteMessageRepository.
 @MainActor
 struct SyncCoordinator {
     let repository: any MessageRepository

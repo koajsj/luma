@@ -15,6 +15,10 @@ root install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /opt/luma/config "$BACKUP_DI
 root install -d -m 0755 /opt/luma/data
 lock_operation
 require_no_incomplete_restore
+private_tmp=$(mktemp -d /opt/luma/config/.install.XXXXXX)
+trap 'rm -rf "$private_tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [[ ! -d /opt/luma/data/postgres ]]; then root install -d -m 0700 /opt/luma/data/postgres; fi
 if [[ ! -d /opt/luma/data/redis ]]; then
     root install -d -m 0700 -o 999 -g 999 /opt/luma/data/redis
@@ -46,16 +50,18 @@ if [[ ! -f "$ENV_FILE" ]]; then
     jwt_secret=$(openssl rand -hex 32)
     user_id_secret=$(openssl rand -hex 32)
     printf 'LUMA_MODE=%s\nLUMA_DOMAIN=%s\nLUMA_SITE=%s\nPOSTGRES_PASSWORD=%s\nREDIS_PASSWORD=%s\nLUMA_JWT_SECRET=%s\nLUMA_USERID_HMAC_SECRET=%s\nLUMA_STORAGE_DIR=%s\n' \
-        "$mode" "$domain" "$site" "$password" "$redis_password" "$jwt_secret" "$user_id_secret" "$STORAGE_DIR" > "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
+        "$mode" "$domain" "$site" "$password" "$redis_password" "$jwt_secret" "$user_id_secret" "$STORAGE_DIR" > "$private_tmp/initial.env"
+    chmod 600 "$private_tmp/initial.env"
+    mv "$private_tmp/initial.env" "$ENV_FILE"
 fi
 require_install
 # Existing volumes keep their owner. Add only a new API credential, never rotate
 # PostgreSQL/HMAC/backup keys or rewrite ownership automatically.
 if ! grep -q '^LUMA_DATABASE_RUNTIME_PASSWORD=' "$ENV_FILE"; then
-    config_next=$(mktemp /opt/luma/config/.env.database.XXXXXX)
+    config_next="$private_tmp/database.env"
     cp "$ENV_FILE" "$config_next"
-    printf '\nLUMA_DATABASE_RUNTIME_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> "$config_next"
+    runtime_password=$(openssl rand -hex 32)
+    printf '\nLUMA_DATABASE_RUNTIME_PASSWORD=%s\n' "$runtime_password" >> "$config_next"
     chmod 600 "$config_next"
     mv "$config_next" "$ENV_FILE"
 fi
@@ -65,14 +71,13 @@ for key in POSTGRES_PASSWORD LUMA_DATABASE_RUNTIME_PASSWORD REDIS_PASSWORD LUMA_
     grep -Eq "^$key=[0-9a-fA-F]{64}$" "$ENV_FILE" || die "$key 缺失或无效。"
 done
 redis_password=$(env_value REDIS_PASSWORD)
-redis_config=$(mktemp)
+redis_config="$private_tmp/redis.conf"
 printf 'save ""\nappendonly no\ndir /data\nrequirepass %s\n' "$redis_password" > "$redis_config"
 redis_changed=0
 if [[ -f /opt/luma/config/redis.conf ]] && ! root cmp -s "$redis_config" /opt/luma/config/redis.conf; then
     redis_changed=1
 fi
 root install -m 0400 -o 999 -g 999 "$redis_config" /opt/luma/config/redis.conf
-rm -f "$redis_config"
 if ! command -v docker >/dev/null || ! root docker compose version >/dev/null 2>&1; then
     for package in docker.io docker-compose docker-compose-v2 podman-docker containerd runc; do
         if dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed'; then

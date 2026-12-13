@@ -46,33 +46,18 @@ struct OnlineConnectionViewModel {
     }
 
     func revoke(deviceID: UUID) async throws {
-        guard deviceID != (try store.registration(for: user.userID))?.backendDeviceID else {
+        guard let registration = try store.registration(for: user.userID) else { throw RemoteError.unregistered }
+        guard deviceID != registration.backendDeviceID else {
             throw RemoteError.server(409, "cannot_revoke_current_device")
         }
-        _ = try await client().request("DELETE", path: "/devices/\(deviceID.uuidString.lowercased())")
-        // Other devices receive device.revoked through their cursor; this device drops stale trust now.
-        for trust in try context.fetch(FetchDescriptor<RemoteDeviceTrust>()).filter({
-            $0.ownerID == user.id && $0.backendDeviceID == deviceID
-        }) { context.delete(trust) }
-        let vault = V4SessionVault()
-        if let localDeviceID = (try store.registration(for: user.userID))?.backendDeviceID {
-            try vault.deletePeer(userID: user.userID, localDeviceID: localDeviceID,
-                remoteDeviceID: deviceID)
-        }
-        for session in try context.fetch(FetchDescriptor<V4SessionMetadata>()).filter({
-            $0.ownerID == user.id && $0.remoteDeviceID == deviceID
-        }) {
-            try vault.deletePeer(userID: user.userID, localDeviceID: session.localDeviceID,
-                remoteDeviceID: deviceID)
-            context.delete(session)
-        }
-        for item in try context.fetch(FetchDescriptor<V4PendingEvent>()).filter({
-            $0.ownerID == user.id
-        }) { context.delete(item) }
-        for item in try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).filter({
-            $0.ownerID == user.id && $0.state != "sent"
-        }) { item.state = "failed"; item.attempts = 5 }
-        try context.save()
+        let generation = security.authorizationGeneration
+        let api = try client()
+        _ = try await api.request("DELETE", path: "/devices/\(deviceID.uuidString.lowercased())")
+        try requireCurrentAccount()
+        guard generation == security.authorizationGeneration else { throw MessageStoreError.locked }
+        let repository = RemoteMessageRepository(context: context, user: user, security: security,
+            client: api, registration: registration)
+        try repository.applyDeviceRevocation(deviceID)
     }
 
     func profile() async throws -> RemoteProfile {
@@ -89,6 +74,7 @@ struct OnlineConnectionViewModel {
 
     func requestFriend(_ userID: String) async throws {
         try await RemoteAccountRepository(client: client()).requestFriend(userID: userID)
+        try requireCurrentAccount()
         let normalized = try LocalRepository.normalizedUserID(userID)
         if try context.fetch(FetchDescriptor<Friend>()).contains(where: {
             $0.ownerID == user.id && $0.userID == normalized
@@ -106,8 +92,6 @@ struct OnlineConnectionViewModel {
         let repository = RemoteAccountRepository(client: try client())
         if accept {
             try await repository.accept(item.requestID)
-            _ = try? LocalRepository(context: context).addFriend(owner: user, userID: item.fromUserID,
-                                                                   nickname: item.fromUserID, encryption: try security.encryptionService())
             _ = try await syncConfirmedContacts()
         } else {
             try await repository.reject(item.requestID)
@@ -125,10 +109,17 @@ struct OnlineConnectionViewModel {
 
     func syncConfirmedContacts() async throws -> Int {
         let contacts = try await RemoteAccountRepository(client: client()).confirmedFriends()
-        let current = try context.fetch(FetchDescriptor<Friend>()).filter { $0.ownerID == user.id }
+        try requireCurrentAccount()
+        let ownerID = user.id
+        let current = try context.fetch(FetchDescriptor<Friend>(predicate: #Predicate { $0.ownerID == ownerID }))
+        let byID = Dictionary(grouping: current, by: \.userID)
+        guard contacts.allSatisfy({ contact in
+            let matches = byID[contact.userID] ?? []
+            return matches.count <= 1 && matches.first?.remoteUserID.map { $0 == contact.id } != false
+        }), Set(contacts.map(\.userID)).count == contacts.count else { throw RemoteError.invalidResponse }
         var added = 0
         for contact in contacts {
-            if let existing = current.first(where: { $0.userID == contact.userID }) {
+            if let existing = byID[contact.userID]?.first {
                 existing.remoteUserID = contact.id
             } else {
                 let friend = try LocalRepository(context: context).addFriend(owner: user,
@@ -145,20 +136,13 @@ struct OnlineConnectionViewModel {
         try await RemotePresenceProvider(client: client()).snapshot(for: userID)
     }
 
-    func watchHints(onHint: @escaping @Sendable () async -> Void) async {
-        while !Task.isCancelled {
-            do {
-                try await WebSocketTransport(client: client()).connect(onHint: onHint)
-            } catch RemoteError.authenticationExpired {
-                return
-            } catch {
-                if Task.isCancelled { return }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-            }
-        }
+    private func requireCurrentAccount() throws {
+        try Task.checkCancellation()
+        guard try security.currentUserID() == user.userID else { throw MessageStoreError.locked }
     }
 
     private func client() throws -> RemoteAPIClient {
+        try requireCurrentAccount()
         guard let registration = try store.registration(for: user.userID) else { throw RemoteError.unregistered }
         return try RemoteAPIClient(baseURL: registration.baseURL, userID: user.userID)
     }

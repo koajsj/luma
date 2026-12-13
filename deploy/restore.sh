@@ -13,14 +13,45 @@ stage=''
 state_tmp=''
 config_tmp=''
 services_stopped=0
+published=0
+
+install_cli() {
+    local tmp
+    tmp=$(root mktemp /usr/local/bin/.luma.XXXXXX) || return 1
+    if root install -m 0755 "$APP_DIR/deploy/luma" "$tmp" &&
+        root mv -fT "$tmp" /usr/local/bin/luma; then
+        return 0
+    fi
+    root rm -f "$tmp"
+    return 1
+}
 
 cleanup_committed() {
-    local staged
+    local staged finished
     staged=$(cat "$state/stage")
     [[ $staged =~ ^/opt/luma/data/\.restore\.[A-Za-z0-9]{6}$ ]] || return 1
+    finished="$state.done-${staged##*.}"
+    [[ ! -e $finished && ! -L $finished ]] || return 1
     root rm -rf "$old_storage" || return 1
     root rm -rf "$staged" || return 1
-    rm -rf "$state"
+    # Never expose a partially deleted active journal to a future recover.
+    published=1
+    mv -T "$state" "$finished" || return 1
+    rm -rf "$finished" || printf '服务已开放，已完成的恢复日志清理失败，请核查 %s。\n' "$finished" >&2
+    install_cli || printf '服务已开放，管理命令仍使用恢复前版本，请手动核对并更新。\n' >&2
+}
+
+# After Caddy is allowed to accept requests, a failed external probe must
+# never rewind the database. Recovery may only finish publishing and cleanup.
+finish_publication() {
+    start_proxy && health >/dev/null || return 1
+    : > "$state/committed" || return 1
+    cleanup_committed
+}
+
+publish_backend() {
+    : > "$state/publishing" || return 1
+    finish_publication
 }
 
 # A durable marker is written before any database or storage mutation. This
@@ -30,6 +61,10 @@ recover_previous() {
     [[ -d $state && ! -L $state ]] || return 1
     if [[ -f $state/committed ]]; then
         cleanup_committed
+        return
+    fi
+    if [[ -f $state/publishing ]]; then
+        compose up -d --wait postgres redis && resume_backend && finish_publication
         return
     fi
     saved_current=$(cat "$state/current")
@@ -50,11 +85,11 @@ recover_previous() {
         backup_identity_args "$(cat "$state/previous-db-key-id")"
         compose up -d postgres --wait || return 1
         backup_decrypt "$state/previous-db.age" |
-            compose exec -T postgres pg_restore -l >/dev/null || return 1
+            check_database_archive || return 1
         compose exec -T postgres dropdb -U luma --if-exists luma || return 1
         compose exec -T postgres createdb -U luma -O luma luma || return 1
         backup_decrypt "$state/previous-db.age" |
-            compose exec -T postgres pg_restore -U luma -d luma --no-owner --no-acl || return 1
+            compose exec -T postgres pg_restore --exit-on-error -U luma -d luma --no-owner --no-acl || return 1
     fi
     if [[ -f $state/storage-mutating ]]; then
         if root test -d "$old_storage"; then
@@ -67,17 +102,17 @@ recover_previous() {
             root test -d "$STORAGE_DIR" || return 1
         fi
     fi
-    compose build backend migrate && start_services && health >/dev/null || return 1
-    root install -m 0755 "$APP_DIR/deploy/luma" /usr/local/bin/luma || return 1
-    root rm -rf "$staged" || return 1
-    rm -rf "$state"
+    compose build backend migrate && start_backend && publish_backend
 }
 
 if [[ ${1:-} == recover ]]; then
     [[ -d $state ]] || die '没有未完成的恢复操作。'
     if recover_previous; then
-        printf '旧配置、代码、数据库和密文目录已恢复并通过就绪检查。\n'
+        printf '恢复日志处理完成。请核对当前版本、服务状态和数据。\n'
         exit 0
+    fi
+    if [[ -f $state/publishing || -f $state/committed ]]; then
+        die '恢复已进入开放或清理阶段，请核对运行状态和恢复日志。不会用旧快照覆盖当前数据。'
     fi
     if compose stop backend caddy; then
         die '自动补偿失败；对外服务已停止。保留恢复状态、原数据库加密快照和旧文件目录，请人工排查。'
@@ -117,7 +152,7 @@ fi
 backup_data() {
     if [[ $format == 2 ]]; then backup_decrypt "$backup/$1.age"; else cat "$backup/$1"; fi
 }
-backup_data postgres.dump | compose exec -T postgres pg_restore -l >/dev/null ||
+backup_data postgres.dump | check_database_archive ||
     die '数据库归档损坏或解密失败。'
 storage_bytes=$(backup_data storage.tar.gz |
     python3 "$APP_DIR/deploy/backup-format.py" verify-storage) ||
@@ -182,19 +217,30 @@ fi
 backup_require_recovery
 stage=$(root mktemp -d /opt/luma/data/.restore.XXXXXX)
 root test -d "$stage" || die '无法创建恢复暂存目录。'
-config_tmp=''
-services_stopped=0
 restore_cleanup() {
     local result=$? recovered=0
     trap - EXIT INT TERM
     if [[ -n $config_tmp ]]; then rm -f "$config_tmp" || printf '临时配置清理失败：%s\n' "$config_tmp" >&2; fi
     if [[ -n $state_tmp ]]; then rm -rf "$state_tmp" || printf '临时恢复日志清理失败：%s\n' "$state_tmp" >&2; fi
     if (( result != 0 )); then
+        if (( published )) && [[ ! -d $state ]]; then
+            printf '服务已开放，恢复日志已移出活动目录。请核对管理命令及清理结果。\n' >&2
+            exit "$result"
+        fi
+        if [[ -f $state/publishing || -f $state/committed ]]; then
+            printf '已进入对外开放阶段，不再回写旧快照。请检查服务和代理，并运行 luma restore recover 完成就绪检查或清理。\n' >&2
+            exit "$result"
+        fi
         set +e
         if [[ -d $state ]]; then
             recover_previous && recovered=1
+            if [[ -f $state/publishing || -f $state/committed ]]; then
+                printf '补偿已进入开放阶段，请运行 luma restore recover 继续就绪检查或清理。\n' >&2
+                exit "$result"
+            fi
+            stage=''
         elif (( services_stopped )); then
-            start_services && health >/dev/null && recovered=1
+            resume_services && health >/dev/null && recovered=1
         else
             recovered=1
         fi
@@ -231,15 +277,24 @@ printf '%s\n' "$current" > "$state_tmp/current"
 printf '%s\n' "$stage" > "$state_tmp/stage"
 backup_key_id > "$state_tmp/previous-db-key-id"
 chmod 600 "$state_tmp"/*
+# Keep the recovery-aware dispatcher until the active journal is retired.
+install_cli
+if [[ ${LUMA_ROLLBACK_SNAPSHOT:-0} == 1 ]]; then
+    snapshot=$(LUMA_UPDATE_SNAPSHOT=1 bash "$APP_DIR/deploy/backup.sh")
+    services_stopped=1
+    printf '回滚前备份已完成：%s\n' "$snapshot"
+fi
 mv "$state_tmp" "$state"
 state_tmp=''
-services_stopped=1
-compose stop backend caddy
+if (( ! services_stopped )); then
+    services_stopped=1
+    compose stop backend caddy
+fi
 compose exec -T postgres pg_dump -U luma -d luma -Fc |
     backup_encrypt_stream "$state/previous-db.age"
 backup_identity_args "$(cat "$state/previous-db-key-id")"
 backup_decrypt "$state/previous-db.age" |
-    compose exec -T postgres pg_restore -l >/dev/null || die '原数据库快照验证失败。'
+    check_database_archive || die '原数据库快照验证失败。'
 : > "$state/snapshot-complete"
 
 if [[ -n ${2:-} ]]; then
@@ -257,15 +312,12 @@ compose exec -T postgres createdb -U luma -O luma luma
 # Restore with the backup identity, not the key used for the compensation snapshot.
 if [[ $format == 2 ]]; then backup_identity_args "$(cat "$backup/BACKUP_KEY_ID")" "${3:-}"; fi
 backup_data postgres.dump |
-    compose exec -T postgres pg_restore -U luma -d luma --no-owner --no-acl
+    compose exec -T postgres pg_restore --exit-on-error -U luma -d luma --no-owner --no-acl
 : > "$state/storage-mutating"
 root mv "$STORAGE_DIR" "$old_storage"
 root mv "$stage/storage" "$STORAGE_DIR"
 root chown -R 10001:10001 "$STORAGE_DIR"
 compose build backend migrate
-start_services
-health >/dev/null || die '恢复后的服务就绪检查失败。'
-root install -m 0755 "$APP_DIR/deploy/luma" /usr/local/bin/luma
-: > "$state/committed"
-cleanup_committed || die '数据已恢复且服务就绪，但旧文件清理未完成；运行 luma restore recover。'
+start_backend
+publish_backend
 printf '恢复完成：%s\n' "$backup"

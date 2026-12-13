@@ -7,7 +7,7 @@ enum V4AttachmentError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidDescriptor: "附件信息无效或文件已被篡改"
-        case .tooLarge: "附件不能超过 20 MB"
+        case .tooLarge: "附件不能超过 20 MiB"
         case .missingLocalFile: "附件本地副本不存在，请重新选择文件"
         }
     }
@@ -58,6 +58,9 @@ struct V4AttachmentIntent: Codable {
 /// A fresh random 256-bit key is carried only within the per-device v4 message.
 /// The server stores the AES-GCM combined ciphertext and SHA-256 of that ciphertext.
 enum V4AttachmentCrypto {
+    static let maxPlaintextSize = 20 << 20
+    static let maxCiphertextSize = maxPlaintextSize + 12 + 16
+
     static func makeDescriptor(attachmentID: UUID, messageID: UUID, conversationID: UUID,
                                type: MessageType, name: String) -> V4AttachmentDescriptor {
         let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
@@ -67,7 +70,7 @@ enum V4AttachmentCrypto {
     }
 
     static func encrypt(_ data: Data, descriptor: V4AttachmentDescriptor) throws -> EncryptedData {
-        guard data.count <= 20 << 20, descriptor.key.count == 32 else { throw V4AttachmentError.tooLarge }
+        guard data.count <= maxPlaintextSize, descriptor.key.count == 32 else { throw V4AttachmentError.tooLarge }
         let box = try AES.GCM.seal(data, using: SymmetricKey(data: descriptor.key),
                                    authenticating: binding(descriptor))
         guard let combined = box.combined else { throw V4AttachmentError.invalidDescriptor }
@@ -75,7 +78,7 @@ enum V4AttachmentCrypto {
     }
 
     static func decrypt(_ encrypted: EncryptedData, descriptor: V4AttachmentDescriptor) throws -> Data {
-        guard descriptor.key.count == 32, let expected = descriptor.ciphertextHash,
+        guard encrypted.bytes.count <= maxCiphertextSize, descriptor.key.count == 32, let expected = descriptor.ciphertextHash,
               expected.count == 32, descriptor.remoteObjectID != nil,
               Data(SHA256.hash(data: encrypted.bytes)) == expected else { throw V4AttachmentError.invalidDescriptor }
         do {
@@ -91,6 +94,7 @@ enum V4AttachmentCrypto {
               descriptor.type != .text, descriptor.key.count == 32,
               descriptor.remoteObjectID != nil, descriptor.ciphertextHash?.count == 32,
               !descriptor.name.isEmpty, descriptor.name.utf8.count <= 255,
+              descriptor.name != ".", descriptor.name != "..", !descriptor.name.utf8.contains(0),
               !descriptor.name.contains("/") && !descriptor.name.contains("\\") else {
             throw V4AttachmentError.invalidDescriptor
         }

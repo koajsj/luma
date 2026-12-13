@@ -1,7 +1,6 @@
 package presence
 
 import (
-	"context"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"luma/backend/internal/middleware"
@@ -92,11 +91,4 @@ func (s Service) Get(w http.ResponseWriter, r *http.Request) {
 		online = count > 0
 	}
 	middleware.JSON(w, 200, map[string]any{"online": online, "lastSeenAt": last})
-}
-func (s Service) Typing(ctx context.Context, device, conversation string, active bool) error {
-	key := "typing:" + conversation + ":" + device
-	if active {
-		return s.Redis.Set(ctx, key, "1", 8*time.Second).Err()
-	}
-	return s.Redis.Del(ctx, key).Err()
 }

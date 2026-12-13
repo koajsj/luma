@@ -57,8 +57,46 @@ final class PrivacyShieldManager {
             enabled: backgroundEnabled, sensitiveConversationVisible: visibleSensitiveConversationID != nil)
     }
 
+    func hidesContent(using preferences: PrivacyPreferences) -> Bool {
+        shouldMask(captureProtection: preferences.effectiveScreenCaptureProtection || visibleSensitiveConversationID != nil,
+                   backgroundEnabled: preferences.effectiveBackgroundHide)
+    }
+
     func allowsNotificationPreview(for conversation: Conversation, preferences: PrivacyPreferences) -> Bool {
         conversation.requiresPrivacyShield != true && conversation.requiresUnlock != true &&
         preferences.effectiveMessagePreviews
+    }
+}
+
+// A presented sheet is above the presenting view's overlay. Each presentation
+// needs the same privacy boundary, including VoiceOver and touch handling.
+private struct ShieldedPresentation: ViewModifier {
+    @Environment(PrivacyShieldManager.self) private var shield
+    @Environment(SecurityManager.self) private var security
+
+    func body(content: Content) -> some View {
+        let hidden = shield.hidesContent(using: security.preferences) || security.phase != .unlocked
+        content
+            .accessibilityHidden(hidden)
+            .allowsHitTesting(!hidden)
+            .overlay {
+                if hidden {
+                    ContentUnavailableView("内容已隐藏", systemImage: "eye.slash")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+                }
+            }
+    }
+}
+
+extension View {
+    func protectedSheet<Content: View>(isPresented: Binding<Bool>, onDismiss: (() -> Void)? = nil,
+                                       @ViewBuilder content: @escaping () -> Content) -> some View {
+        sheet(isPresented: isPresented, onDismiss: onDismiss) { content().modifier(ShieldedPresentation()) }
+    }
+
+    func protectedSheet<Item: Identifiable, Content: View>(item: Binding<Item?>, onDismiss: (() -> Void)? = nil,
+                                                          @ViewBuilder content: @escaping (Item) -> Content) -> some View {
+        sheet(item: item, onDismiss: onDismiss) { content($0).modifier(ShieldedPresentation()) }
     }
 }

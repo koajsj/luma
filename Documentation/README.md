@@ -13,4 +13,4 @@
 
 开发新功能前，先读对应的 Architecture、Security、Protocol 文档，并对照当前代码确认状态。若实现与文档不符，以代码的可验证行为为准，同时更新文档。不要把设计草案描述为已部署能力。
 
-最新源码审查：[2026-10-13 审查与修复记录](Security/Source_Audit_2026-10-13.md)。包含审查时的修复证据与首次会话并发冲突。后续默认关闭的恢复实现与剩余验收项见 [v4 恢复验收](Security/V4_Recovery_Validation.md)。
+[安全治理记录](Security/Privacy_Boundary_Governance_2026-10-22.md)汇总后续修复与验收限制。可追溯 [10 月 22 日源码审查](Security/Source_Audit_2026-10-22.md)和 [10 月 13 日审查](Security/Source_Audit_2026-10-13.md)。首次握手冲突恢复默认关闭，见 [v4 恢复验收](Security/V4_Recovery_Validation.md)。

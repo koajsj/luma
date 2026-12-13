@@ -10,7 +10,8 @@
 - 本地 iOS 联调见 [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md)：使用可信开发 TLS、隔离 PostgreSQL/Redis、设备签名登录和双模拟器流程。Compose 已改用持久化本地密文卷，不再依赖 MinIO。
 - 后端直接对外提供生产服务时必须设置 `TLS_CERT_FILE` 与 `TLS_KEY_FILE`。VPS Compose 则由 Caddy 终止公网 TLS；后端仅连接 Docker `internal` 私有网络，不映射宿主机端口，因此容器内显式设置 `LUMA_ALLOW_INSECURE_LOCAL=true`。严禁将该 HTTP 监听器直接暴露公网。生产还需监控、离机备份及证书管理。
 - 必需：`DATABASE_URL`、`LUMA_USERID_HMAC_SECRET`（独立随机 32 字节的 64 位十六进制表示）。密钥只通过环境变量注入，不能进入数据库、日志或 Git；恢复数据库必须恢复相同密钥。可选：`REDIS_URL`、`LOCAL_STORAGE_DIR`、`S3_ENDPOINT`、`S3_BUCKET`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_SECURE`、`LUMA_ADDR`、`MIGRATIONS_DIR`。`LOCAL_STORAGE_DIR` 为绝对路径并优先于 S3；两者均未配置时文件接口返回 `503`。PostgreSQL/Redis 缺失会阻止启动。
-- 兼容模式默认 `LUMA_AUTO_MIGRATE=true`：启动时执行 `migrations/*.sql` 并补齐 UserID HMAC 索引。`luma migrate` 只执行这两步，不连接 Redis/存储、不启动 HTTP。显式设置 `LUMA_AUTO_MIGRATE=false` 后，API 只读校验 migration 版本集合与 HMAC 索引，并拒绝管理员/所有者、成员角色及 DDL 权限；缺迁移、缺索引或错误 HMAC 密钥均停止启动，不回退管理员连接。迁移不含自动降级。
+- `S3_SECURE` 默认为 true，`LUMA_ALLOW_INSECURE_LOCAL` 默认为 false。显式配置应填写 true 或 false，无法解析的值会阻止 API 启动，避免错误配置意外禁用 TLS。
+- 兼容模式默认 `LUMA_AUTO_MIGRATE=true`：启动时执行 `migrations/*.sql` 并补齐 UserID HMAC 索引。`luma migrate` 只读取数据库、迁移目录和 HMAC 配置，不要求 HTTP/TLS 参数，不连接 Redis 或存储。显式设置 `LUMA_AUTO_MIGRATE=false` 后，API 只读校验 migration 版本集合与 HMAC 索引，并拒绝管理员/所有者、成员角色及 DDL 权限；缺迁移、缺索引或错误 HMAC 密钥均停止启动，不回退管理员连接。迁移不含自动降级。
 - 独立运行角色授权模板见 [`ops/runtime-grants.sql`](ops/runtime-grants.sql)。它必须由管理员在专用 Luma 数据库上显式执行，不属于自动 migrations。默认 VPS Compose 已将 API 固定为 `luma_api`，迁移/授权为短时管理员任务；恢复后重新授权，旧版本回滚必须通过兼容门禁。现有卷首次切换和完整容器生命周期仍需隔离演练，不能宣称已在 VPS 验收。迁移、恢复和回滚的操作边界见[部署指南](../deploy/README_DEPLOY.md#数据库权限拆分)。
 
 OpenAPI 见 [openapi/openapi.yaml](openapi/openapi.yaml)。所有受保护 HTTP 请求和 WebSocket 握手均要求 Bearer token 与设备 Ed25519 请求签名。具体签名文本见 OpenAPI `info.description`；`/auth/refresh` 使用 refresh token 同样签名。访问 token 15 分钟、refresh token 30 天，只持久化哈希，刷新时轮换并撤销旧访问 token；重放旧 refresh token 会撤销整个令牌家族。
@@ -23,7 +24,7 @@ OpenAPI 见 [openapi/openapi.yaml](openapi/openapi.yaml)。所有受保护 HTTP 
 
 消息发送校验当前好友关系、会话成员、所有活动目标设备及附件归属；消息、逐设备密文信封和逐设备连续序号事件在同一 PostgreSQL 事务中提交。WebSocket 推送事件提示，离线恢复以 `GET /v1/sync/events` 为准。事件可重复投递，客户端须在本地落盘后按序 ack。发送请求需稳定的 `messageID` 和 `Idempotency-Key`。
 
-文件上传采用带设备认证的受控 API：声明密文大小与 SHA-256 → PUT 密文字节 → 服务端验证密文字节大小/哈希并完成。服务端无法鉴定上传字节是否真由客户端正确加密；下载后客户端必须校验哈希并自行解密。附件读取要求当前所有者或仍有好友关系且未屏蔽的会话成员；已删除消息的附件不再向非所有者开放。当前上限 100 MiB，不提供分片续传。
+文件上传采用带设备认证的受控 API：声明密文大小与 SHA-256 → PUT 密文字节 → 服务端验证密文字节大小/哈希并完成。服务端无法鉴定上传字节是否真由客户端正确加密；下载后客户端必须校验哈希并自行解密。附件读取要求当前所有者或仍有好友关系且未屏蔽的会话成员；已删除消息的附件不再向非所有者开放。新上传密文上限为 20 MiB + 28 字节（当前客户端明文最多 20 MiB，包含 12 字节 nonce 和 16 字节认证标签），不提供分片续传。
 
 附件状态为 `pending → stored → verified → deleted`；旧数据库的 `complete` 继续可读。删除时先撤销数据库可见性，再删除密文对象与记录；启动及定时清理已删除对象和超过 10 分钟的未完成上传。对象存储与 PostgreSQL 仍无跨系统原子事务，清理失败会保留墓碑供下一次重试。
 

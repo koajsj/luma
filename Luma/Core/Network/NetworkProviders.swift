@@ -1,28 +1,4 @@
 import Foundation
-import SwiftData
-
-enum NetworkBoundaryError: LocalizedError {
-    case unavailable
-    var errorDescription: String? { "Luma 当前仅支持本机使用，尚未连接通信服务" }
-}
-
-/// The local simulator remains available when no backend account is configured.
-struct APIRequest { let path: String; let body: Data? }
-struct APIResponse { let body: Data; let statusCode: Int }
-protocol APIClient { func perform(_ request: APIRequest) throws -> APIResponse }
-struct MockAPIClient: APIClient {
-    func perform(_ request: APIRequest) throws -> APIResponse { throw NetworkBoundaryError.unavailable }
-}
-
-struct AuthIdentity { let userID: String; let deviceID: UUID }
-protocol AuthProvider {
-    func authenticate(userID: String, proof: Data) throws -> AuthIdentity
-    func signOut() throws
-}
-struct MockAuthProvider: AuthProvider {
-    func authenticate(userID: String, proof: Data) throws -> AuthIdentity { throw NetworkBoundaryError.unavailable }
-    func signOut() throws { }
-}
 
 /// Events stay in memory until the coordinator applies them successfully.
 @MainActor

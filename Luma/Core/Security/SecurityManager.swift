@@ -4,6 +4,10 @@ import LocalAuthentication
 import Observation
 import SwiftData
 
+extension Notification.Name {
+    static let willEndLumaAuthorization = Notification.Name("Luma.willEndAuthorization")
+}
+
 enum AuthenticationError: LocalizedError {
     case invalidCredentials, incorrectPIN, noSession, biometricsUnavailable, pinNotConfigured
     var errorDescription: String? {
@@ -29,7 +33,8 @@ final class SecurityManager {
     private let keys: KeyManager
     private let lifecycle: KeyLifecycleManager
     @ObservationIgnored private var unlockedKey: SymmetricKey?
-    @ObservationIgnored private var authorizationGeneration = UUID()
+    @ObservationIgnored private(set) var authorizationGeneration = UUID()
+    @ObservationIgnored private(set) var evaluatingBiometrics = false
     private let sessionAccount = "active-user-id"
 
     init(keychain: KeychainManager = KeychainManager()) {
@@ -105,20 +110,28 @@ final class SecurityManager {
     }
 
     func unlockWithBiometrics(context: ModelContext) async throws {
-        guard let id = activeUserID else { throw AuthenticationError.noSession }
-        let generation = authorizationGeneration, expectedPhase = phase
+        guard phase == .locked, let id = activeUserID,
+              let user = try LocalRepository(context: context).user(id),
+              try storedFaceIDPreference(for: user) else { throw AuthenticationError.noSession }
+        try await evaluateFaceID(reason: "解锁 Luma")
+        guard phase == .locked, activeUserID == id, user.modelContext === context,
+              try storedFaceIDPreference(for: user) else { throw AuthenticationError.noSession }
+        try unlock(user: user, key: try keys.read(for: id), context: context)
+    }
+
+    private func evaluateFaceID(reason: String) async throws {
+        let generation = authorizationGeneration
         let auth = LAContext()
-        var error: NSError?
-        guard auth.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error), auth.biometryType == .faceID else {
+        guard !evaluatingBiometrics,
+              auth.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil),
+              auth.biometryType == .faceID else { throw AuthenticationError.biometricsUnavailable }
+        evaluatingBiometrics = true
+        defer { evaluatingBiometrics = false }
+        guard try await auth.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) else {
             throw AuthenticationError.biometricsUnavailable
         }
-        try await auth.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "解锁 Luma")
         try Task.checkCancellation()
-        guard authorizationGeneration == generation, activeUserID == id, phase == expectedPhase else {
-            throw AuthenticationError.noSession
-        }
-        guard let user = try LocalRepository(context: context).user(id) else { throw AuthenticationError.noSession }
-        try unlock(user: user, key: try keys.read(for: id), context: context)
+        guard authorizationGeneration == generation else { throw AuthenticationError.noSession }
     }
 
     func canUseBiometrics() -> Bool {
@@ -135,19 +148,18 @@ final class SecurityManager {
     }
 
     func verifyChatBiometrics() async throws {
-        let id = try currentUserID(), generation = authorizationGeneration
-        let auth = LAContext()
-        guard auth.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil), auth.biometryType == .faceID else {
-            throw AuthenticationError.biometricsUnavailable
-        }
-        try await auth.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "查看此聊天")
-        try Task.checkCancellation()
-        guard authorizationGeneration == generation, try currentUserID() == id else {
-            throw MessageStoreError.locked
-        }
+        let id = try currentUserID()
+        guard preferences.faceIDEnabled else { throw AuthenticationError.biometricsUnavailable }
+        try await evaluateFaceID(reason: "查看此聊天")
+        guard preferences.faceIDEnabled, try currentUserID() == id else { throw MessageStoreError.locked }
+    }
+
+    func invalidateDeviceAuthorization() {
+        authorizationGeneration = UUID()
     }
 
     func lock() {
+        if phase == .unlocked { NotificationCenter.default.post(name: .willEndLumaAuthorization, object: self) }
         authorizationGeneration = UUID()
         if phase == .unlocked {
             unlockedKey = nil; preferences = PrivacyPreferences(); phase = .locked
@@ -155,6 +167,7 @@ final class SecurityManager {
     }
 
     func logout() throws {
+        NotificationCenter.default.post(name: .willEndLumaAuthorization, object: self)
         authorizationGeneration = UUID()
         if let activeUserID {
             let remote = RemoteSessionStore(keychain: keychain)

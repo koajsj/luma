@@ -159,6 +159,9 @@ final class Message {
     var deviceID: UUID?
     var lastEventID: UUID?
     var expiresAt: Date?
+    // The scheduled purge may still be pending after an app suspension.
+    var hasExpired: Bool { expiresAt.map { $0 <= Date.now } ?? false }
+    var isContentAvailable: Bool { !deleted && !hasExpired }
     var encryptionVersion: Int?
     var sessionKeyVersion: Int?
     var messageKeyIndex: Int?

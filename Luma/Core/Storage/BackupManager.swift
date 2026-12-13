@@ -5,9 +5,13 @@ import Security
 import SwiftData
 
 enum BackupError: LocalizedError {
+    case tooLarge, conflictingRecords, cleanupRequired
     case invalidFile, wrongAccount, invalidPassword, incompleteData, onlineHistoryCannotRestore, onlineHistoryCannotExport
     var errorDescription: String? {
         switch self {
+        case .tooLarge: "加密备份超出 100 MB，无法安全导出或恢复"
+        case .conflictingRecords: "备份与本机账号或已绑定的好友信息冲突，已停止恢复"
+        case .cleanupRequired: "本机数据已替换，旧数据清理尚未完成。请重新解锁或选择“继续完成恢复清理”，不要重复导入。"
         case .invalidFile: "备份文件格式无效或已损坏"
         case .wrongAccount: "此备份属于另一个 UserID"
         case .invalidPassword: "备份密码错误或文件已损坏"
@@ -30,11 +34,29 @@ struct BackupManager {
     let encryption: EncryptionService
     var sessions: SessionManager? = nil
 
+    private static var exportRoot: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("LumaBackups", isDirectory: true)
+    }
+
+    private static func exportDirectory(for userID: String) throws -> URL {
+        exportRoot.appendingPathComponent(try LocalRepository.normalizedUserID(userID), isDirectory: true)
+    }
+
+    static func temporaryExports(for userID: String) throws -> [URL] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: exportRoot.path) else { return [] }
+        let directory = try exportDirectory(for: userID)
+        var files = try fm.contentsOfDirectory(at: exportRoot, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("Luma-\(userID)-") && $0.pathExtension == "lumabackup" }
+        if fm.fileExists(atPath: directory.path) {
+            files += try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "lumabackup" }
+        }
+        return files
+    }
+
     static func deleteTemporaryExports(for userID: String) throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LumaBackups", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: directory.path) else { return }
-        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        where file.lastPathComponent.hasPrefix("Luma-\(userID)-") && file.pathExtension == "lumabackup" {
+        for file in try temporaryExports(for: userID) {
             try FileManager.default.removeItem(at: file)
         }
     }
@@ -78,6 +100,28 @@ struct BackupManager {
     private struct Envelope: Codable { var format: String; var rounds: UInt32; var salt: Data; var ciphertext: Data }
 
     func export(user: User, password: String) throws -> Data {
+        try Self.seal(snapshot(user: user, password: password), password: password)
+    }
+
+    func exportFile(user: User, password: String, security: SecurityManager) async throws -> URL {
+        let generation = security.authorizationGeneration
+        let snapshot = try self.snapshot(user: user, password: password)
+        let data = try await Self.encryptSnapshot(snapshot, password: password)
+        try Task.checkCancellation()
+        guard generation == security.authorizationGeneration, try security.currentUserID() == user.userID else { throw MessageStoreError.locked }
+        let directory = try Self.exportDirectory(for: user.userID)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("Luma-\(UUID().uuidString).lumabackup")
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        return url
+    }
+
+    private nonisolated static func encryptSnapshot(_ archive: Archive, password: String) async throws -> Data {
+        try Task.checkCancellation()
+        return try seal(archive, password: password)
+    }
+
+    private func snapshot(user: User, password: String) throws -> Archive {
         guard password.count >= 8 else { throw BackupError.invalidPassword }
         let metadata = PrivateMetadataStore(context: context, encryption: encryption)
         let messageStore = MessageStore(context: context, encryption: encryption, sessions: sessions)
@@ -85,87 +129,141 @@ struct BackupManager {
         let friendIDs = Set(friends.map(\.id))
         let conversations = try context.fetch(FetchDescriptor<Conversation>()).filter { $0.ownerID == user.id && friendIDs.contains($0.friendID) }
         let conversationIDs = Set(conversations.map(\.id))
-        let messages = try context.fetch(FetchDescriptor<Message>()).filter { conversationIDs.contains($0.conversationID) }
+        let history = try context.fetch(FetchDescriptor<Message>()).filter { conversationIDs.contains($0.conversationID) }
         let hasSyncProgress = try context.fetch(FetchDescriptor<RemoteSyncCheckpoint>()).contains {
             $0.ownerID == user.id && $0.cursor > 0
         }
         let hasOutgoing = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).contains { $0.ownerID == user.id }
         let hasV4Events = try context.fetch(FetchDescriptor<V4PendingEvent>()).contains { $0.ownerID == user.id }
         let hasV4History = try hasRetainedV4History(ownerID: user.id)
-        guard !messages.contains(where: { [3, 4].contains($0.transportEncryptionVersion ?? 0) }),
+        guard !history.contains(where: { [3, 4].contains($0.transportEncryptionVersion ?? 0) }),
               !hasSyncProgress, !hasOutgoing, !hasV4Events, !hasV4History else {
             throw BackupError.onlineHistoryCannotExport
         }
-        let messageIDs = Set(messages.map(\.id))
+        // Check the whole history for online data before excluding private content.
+        let messages = history.filter { !$0.hasExpired && (!$0.deleted || $0.deletedForEveryone) }
+        let messageIDs = Set(messages.filter { !$0.deleted }.map(\.id))
         let attachments = try context.fetch(FetchDescriptor<Attachment>()).filter { messageIDs.contains($0.messageID) }
         let reactions = try context.fetch(FetchDescriptor<Reaction>()).filter { messageIDs.contains($0.messageID) }
         let userProfile = try metadata.profile(for: user)
+        var preferences = try metadata.preferences(for: user)
+        preferences.faceIDEnabled = false
         let archive = Archive(version: 1, userID: user.userID, nickname: userProfile.nickname, bio: userProfile.bio, avatar: userProfile.avatar,
-                              preferences: try metadata.preferences(for: user),
+                              preferences: preferences,
                               friends: try friends.map { friend in
                                   let profile = try metadata.profile(for: friend)
                                   return FriendRecord(id: friend.id, userID: friend.userID, nickname: profile.nickname,
                                                                       remark: profile.remark, avatar: profile.avatar,
                                                                       privacyRestricted: profile.privacyRestricted,
-                                                                      remoteUserID: friend.remoteUserID,
-                                                                      identityFingerprint: friend.identityFingerprint,
+                                                                      remoteUserID: nil,
+                                                                      identityFingerprint: nil,
                                                                       privateNote: profile.privateNote)
                               },
                               conversations: try conversations.map { ConversationRecord(id: $0.id, friendID: $0.friendID,
                                                                                          draft: try messageStore.draft(in: $0), requiresUnlock: $0.requiresUnlock ?? false,
                                                                                          isPinned: $0.isPinned ?? false, unreadCount: $0.unreadCount ?? 0,
-                                                                                         remoteID: $0.remoteID, requiresPrivacyShield: $0.requiresPrivacyShield) },
+                                                                                         remoteID: nil, requiresPrivacyShield: $0.requiresPrivacyShield) },
                               messages: try messages.map { MessageRecord(id: $0.id, conversationID: $0.conversationID,
-                                                                          type: $0.type, text: try messageStore.displayContent(for: $0),
+                                                                          type: $0.type, text: $0.deleted ? "" : try messageStore.displayContent(for: $0),
                                                                           senderID: $0.senderID, timestamp: $0.timestamp, deleted: $0.deleted,
                                                                           deletedForEveryone: $0.deletedForEveryone, isMine: $0.isMine,
                                                                           replyToID: $0.replyToID, editedAt: $0.editedAt, readAt: $0.readAt,
                                                                           status: $0.status, deliveredAt: $0.deliveredAt, expiresAt: $0.expiresAt,
-                                                                          isFavorite: $0.isFavorite ?? false, forwardedFrom: $0.forwardedFrom,
+                                                                          isFavorite: !$0.deleted && $0.isFavorite == true, forwardedFrom: $0.deleted ? nil : $0.forwardedFrom,
                                                                           deletedAt: $0.deletedAt, deviceID: $0.deviceID, lastEventID: $0.lastEventID,
                                                                           transportEncryptionVersion: $0.transportEncryptionVersion,
                                                                           remoteRevision: $0.remoteRevision) },
                               attachments: try attachments.map { AttachmentRecord(id: $0.id, messageID: $0.messageID, type: $0.type,
                                                                                    metadata: try metadata.attachmentMetadata(for: $0)) },
                               reactions: reactions.map { ReactionRecord(id: $0.id, messageID: $0.messageID, emoji: $0.emoji, reactorID: $0.reactorID) })
-        let salt = try randomSalt()
-        let rounds: UInt32 = 310_000
-        let key = try backupKey(password: password, salt: salt, rounds: rounds)
-        let sealed = try AES.GCM.seal(JSONEncoder().encode(archive), using: key, authenticating: Data("luma-backup-v1".utf8))
-        guard let combined = sealed.combined else { throw BackupError.invalidFile }
-        return try JSONEncoder().encode(Envelope(format: "luma-backup-v1", rounds: rounds, salt: salt, ciphertext: combined))
+        return archive
     }
 
-    /// Replaces only this unlocked account's local content, after decoding and validating the complete archive.
-    func restore(_ file: Data, password: String, into user: User) throws {
-        try Self.resumeRestoreCleanup(for: user, context: context, encryption: encryption,
-                                      keychain: sessions?.keychain ?? KeychainManager())
-        guard file.count <= 100_000_000,
+    private nonisolated static func seal(_ archive: Archive, password: String) throws -> Data {
+        let salt = try randomSalt()
+        let rounds: UInt32 = 310_000
+        let key = try Self.backupKey(password: password, salt: salt, rounds: rounds)
+        let sealed = try AES.GCM.seal(JSONEncoder().encode(archive), using: key, authenticating: Data("luma-backup-v1".utf8))
+        guard let combined = sealed.combined else { throw BackupError.invalidFile }
+        let data = try JSONEncoder().encode(Envelope(format: "luma-backup-v1", rounds: rounds, salt: salt, ciphertext: combined))
+        guard data.count <= Self.maximumBytes else { throw BackupError.tooLarge }
+        return data
+    }
+
+    private nonisolated static let maximumBytes = 100_000_000
+
+    struct Preview {
+        let encryptedFile: Data
+        let friends: Int
+        let conversations: Int
+        let messages: Int
+    }
+
+    // Only the authenticated ciphertext and counts survive the confirmation dialog.
+    nonisolated static func preview(url: URL, password: String, userID: String) async throws -> Preview {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw BackupError.invalidFile
+        }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var data = Data()
+        while let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            try Task.checkCancellation()
+            guard data.count + chunk.count <= maximumBytes else { throw BackupError.tooLarge }
+            data.append(chunk)
+        }
+        let archive = try decode(data, password: password, userID: userID)
+        let now = Date.now
+        let visible = archive.messages.lazy.filter { !$0.deleted && ($0.expiresAt.map { $0 > now } ?? true) }
+        return Preview(encryptedFile: data, friends: archive.friends.count,
+                       conversations: archive.conversations.count, messages: visible.count)
+    }
+
+    private nonisolated static func decode(_ file: Data, password: String, userID: String) throws -> Archive {
+        guard file.count <= maximumBytes,
               let envelope = try? JSONDecoder().decode(Envelope.self, from: file),
               envelope.format == "luma-backup-v1", envelope.rounds == 310_000,
               envelope.salt.count == 16 else { throw BackupError.invalidFile }
-        let key = try backupKey(password: password, salt: envelope.salt, rounds: envelope.rounds)
+        let key = try Self.backupKey(password: password, salt: envelope.salt, rounds: envelope.rounds)
         let plain: Data
         do {
             let box = try AES.GCM.SealedBox(combined: envelope.ciphertext)
             plain = try AES.GCM.open(box, using: key, authenticating: Data("luma-backup-v1".utf8))
         } catch { throw BackupError.invalidPassword }
         guard let archive = try? JSONDecoder().decode(Archive.self, from: plain), archive.version == 1 else { throw BackupError.invalidFile }
-        guard archive.userID == user.userID else { throw BackupError.wrongAccount }
+        guard archive.userID == userID else { throw BackupError.wrongAccount }
         let friendIDs = Set(archive.friends.map(\.id)), conversationIDs = Set(archive.conversations.map(\.id))
         let messageIDs = Set(archive.messages.map(\.id))
         guard friendIDs.count == archive.friends.count, conversationIDs.count == archive.conversations.count,
               messageIDs.count == archive.messages.count,
+              Set(archive.friends.map(\.userID)).count == archive.friends.count,
+              Set(archive.attachments.map(\.id)).count == archive.attachments.count,
+              Set(archive.reactions.map(\.id)).count == archive.reactions.count,
               archive.conversations.allSatisfy({ friendIDs.contains($0.friendID) }),
               archive.messages.allSatisfy({ conversationIDs.contains($0.conversationID) }),
               archive.attachments.allSatisfy({ messageIDs.contains($0.messageID) }),
               archive.reactions.allSatisfy({ messageIDs.contains($0.messageID) }) else { throw BackupError.incompleteData }
 
+        guard archive.messages.allSatisfy({ ($0.transportEncryptionVersion ?? 0) < 3 }) else {
+            throw BackupError.onlineHistoryCannotRestore
+        }
+        return archive
+    }
+
+    /// Re-authenticate on confirmation, then check current device state before any replacement.
+    func restore(_ file: Data, password: String, into user: User) throws {
+        let archive = try Self.decode(file, password: password, userID: user.userID)
+        try Self.resumeRestoreCleanup(for: user, context: context, encryption: encryption,
+                                      keychain: sessions?.keychain ?? KeychainManager())
         // The archive contains no server cursor or consumed one-time private keys.
         // Replacing an online snapshot would silently skip events or make replay undecryptable.
-        let currentConversations = try context.fetch(FetchDescriptor<Conversation>()).filter { $0.ownerID == user.id }
+        let allConversations = try context.fetch(FetchDescriptor<Conversation>())
+        let currentConversations = allConversations.filter { $0.ownerID == user.id }
         let currentConversationIDs = Set(currentConversations.map(\.id))
-        let hasOnlineMessages = try context.fetch(FetchDescriptor<Message>()).contains {
+        let allMessages = try context.fetch(FetchDescriptor<Message>())
+        let hasOnlineMessages = allMessages.contains {
             currentConversationIDs.contains($0.conversationID) &&
             [3, 4].contains($0.transportEncryptionVersion ?? 0)
         }
@@ -175,13 +273,52 @@ struct BackupManager {
         let hasOutgoing = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).contains { $0.ownerID == user.id }
         let hasV4Events = try context.fetch(FetchDescriptor<V4PendingEvent>()).contains { $0.ownerID == user.id }
         let hasV4History = try hasRetainedV4History(ownerID: user.id)
-        guard !archive.messages.contains(where: { [3, 4].contains($0.transportEncryptionVersion ?? 0) }),
-              !hasOnlineMessages, !hasSyncProgress, !hasOutgoing, !hasV4Events, !hasV4History else {
+        guard !hasOnlineMessages, !hasSyncProgress, !hasOutgoing, !hasV4Events, !hasV4History else {
             throw BackupError.onlineHistoryCannotRestore
         }
 
         try Self.validateKeyState(for: user, context: context,
                                   keychain: sessions?.keychain ?? KeychainManager())
+
+        // SwiftData unique IDs can upsert existing rows. Never accept collisions across owners.
+        let allFriends = try context.fetch(FetchDescriptor<Friend>())
+        let oldFriends = allFriends.filter { $0.ownerID == user.id }
+        let oldMessages = allMessages.filter { currentConversationIDs.contains($0.conversationID) }
+        let oldMessageIDs = Set(oldMessages.map(\.id))
+        let attachments = try context.fetch(FetchDescriptor<Attachment>())
+        let reactions = try context.fetch(FetchDescriptor<Reaction>())
+        let importedFriends = Dictionary(uniqueKeysWithValues: archive.friends.map { ($0.id, $0.userID) })
+        let importedChats = Dictionary(uniqueKeysWithValues: archive.conversations.map { ($0.id, $0.friendID) })
+        let importedMessages = Set(archive.messages.map(\.id))
+        let importedAttachments = Set(archive.attachments.map(\.id))
+        let importedReactions = Set(archive.reactions.map(\.id))
+        guard archive.friends.allSatisfy({
+            $0.userID != user.userID && (try? LocalRepository.normalizedUserID($0.userID)) == $0.userID
+        }), allFriends.allSatisfy({ item in
+            guard let id = importedFriends[item.id] else {
+                return item.ownerID != user.id || (item.remoteUserID == nil && item.identityFingerprint == nil)
+            }
+            return item.ownerID == user.id && id == item.userID
+        }), allConversations.allSatisfy({ item in
+            guard let friend = importedChats[item.id] else { return item.ownerID != user.id || item.remoteID == nil }
+            return item.ownerID == user.id && item.friendID == friend
+        }), !allMessages.contains(where: { importedMessages.contains($0.id) && !oldMessageIDs.contains($0.id) }),
+           !attachments.contains(where: { importedAttachments.contains($0.id) && !oldMessageIDs.contains($0.messageID) }),
+           !reactions.contains(where: { importedReactions.contains($0.id) && !oldMessageIDs.contains($0.messageID) }),
+           try !context.fetch(FetchDescriptor<MessageTombstone>()).contains(where: { importedMessages.contains($0.messageID) })
+        else { throw BackupError.conflictingRecords }
+
+        // A password-valid backup is not independent evidence of a peer's identity.
+        let bindings = Dictionary(uniqueKeysWithValues: oldFriends.map {
+            ($0.id, (remote: $0.remoteUserID, pin: $0.identityFingerprint,
+                      pending: $0.pendingIdentityFingerprint, status: $0.sessionStatus))
+        })
+        let chats = Dictionary(uniqueKeysWithValues: currentConversations.map {
+            ($0.id, (remote: $0.remoteID, locked: $0.requiresUnlock, shield: $0.requiresPrivacyShield))
+        })
+        var preferences = archive.preferences
+        preferences.faceIDEnabled = try PrivateMetadataStore(context: context, encryption: encryption)
+            .preferences(for: user).faceIDEnabled
 
         let marker = CleanupState(ownerID: user.id, userID: user.userID, operation: "backupRestore")
         marker.state = RecoveryState.preparing.rawValue
@@ -203,14 +340,9 @@ struct BackupManager {
         try context.save()
         do {
             try context.transaction {
-                let oldFriends = try context.fetch(FetchDescriptor<Friend>()).filter { $0.ownerID == user.id }
                 let oldFriendIDs = Set(oldFriends.map(\.id))
-                let oldConversations = try context.fetch(FetchDescriptor<Conversation>()).filter { $0.ownerID == user.id }
-                let oldConversationIDs = Set(oldConversations.map(\.id))
-                let oldMessages = try context.fetch(FetchDescriptor<Message>()).filter { oldConversationIDs.contains($0.conversationID) }
-                let oldMessageIDs = Set(oldMessages.map(\.id))
-                for item in try context.fetch(FetchDescriptor<Attachment>()).filter({ oldMessageIDs.contains($0.messageID) }) { context.delete(item) }
-                for item in try context.fetch(FetchDescriptor<Reaction>()).filter({ oldMessageIDs.contains($0.messageID) }) { context.delete(item) }
+                for item in attachments where oldMessageIDs.contains(item.messageID) { context.delete(item) }
+                for item in reactions where oldMessageIDs.contains(item.messageID) { context.delete(item) }
                 for item in try context.fetch(FetchDescriptor<UserPresence>()).filter({ oldFriendIDs.contains($0.friendID) }) { context.delete(item) }
                 for item in try context.fetch(FetchDescriptor<SearchIndexEntry>()).filter({ $0.ownerID == user.id }) { context.delete(item) }
                 for item in oldSessions { context.delete(item) }
@@ -218,18 +350,23 @@ struct BackupManager {
                 for item in try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).filter({ $0.ownerID == user.id }) { context.delete(item) }
                 for item in try context.fetch(FetchDescriptor<V4PendingEvent>()).filter({ $0.ownerID == user.id }) { context.delete(item) }
                 for item in oldMessages { context.delete(item) }
-                for item in oldConversations { context.delete(item) }
+                for item in currentConversations { context.delete(item) }
                 for item in oldFriends { context.delete(item) }
 
                 let metadata = PrivateMetadataStore(context: context, encryption: encryption)
                 let messageStore = MessageStore(context: context, encryption: encryption)
                 try metadata.saveProfile(UserPrivateProfile(nickname: archive.nickname, avatar: archive.avatar,
                                                             bio: archive.bio), for: user, persist: false)
-                try metadata.save(archive.preferences, for: user, persist: false)
+                try metadata.save(preferences, for: user, persist: false)
                 for record in archive.friends {
                     let friend = Friend(ownerID: user.id, userID: record.userID, nickname: record.nickname)
                     friend.id = record.id
-                    friend.remoteUserID = record.remoteUserID; friend.identityFingerprint = record.identityFingerprint
+                    if let binding = bindings[record.id] {
+                        friend.remoteUserID = binding.remote
+                        friend.identityFingerprint = binding.pin
+                        friend.pendingIdentityFingerprint = binding.pending
+                        friend.sessionStatus = binding.status
+                    }
                     context.insert(friend)
                     try metadata.saveProfile(FriendPrivateProfile(nickname: record.nickname, avatar: record.avatar,
                                                                  remark: record.remark, privateNote: record.privateNote,
@@ -239,28 +376,35 @@ struct BackupManager {
                 }
                 for record in archive.conversations {
                     let conversation = Conversation(ownerID: user.id, friendID: record.friendID)
-                    conversation.id = record.id; conversation.requiresUnlock = record.requiresUnlock
+                    conversation.id = record.id
+                    conversation.requiresUnlock = record.requiresUnlock || chats[record.id]?.locked == true
                     conversation.isPinned = record.isPinned; conversation.unreadCount = record.unreadCount
-                    conversation.remoteID = record.remoteID
-                    conversation.requiresPrivacyShield = record.requiresPrivacyShield ?? false
+                    conversation.remoteID = chats[record.id]?.remote
+                    conversation.requiresPrivacyShield = record.requiresPrivacyShield == true || chats[record.id]?.shield == true
                     context.insert(conversation)
                     try messageStore.saveDraft(record.draft, in: conversation, persist: false)
                 }
+                let restoreTime = Date.now
+                var restoredContent = Set<UUID>()
                 for record in archive.messages {
+                    if let expiry = record.expiresAt, expiry <= restoreTime { continue }
+                    if record.deleted && !record.deletedForEveryone { continue }
+                    if !record.deleted { restoredContent.insert(record.id) }
                     let message = Message(conversationID: record.conversationID, type: record.type, isMine: record.isMine,
                                           senderID: record.senderID, timestamp: record.timestamp, replyToID: record.replyToID)
                     message.id = record.id; message.deleted = record.deleted; message.deletedForEveryone = record.deletedForEveryone
                     message.editedAt = record.editedAt; message.readAt = record.readAt
-                    message.status = record.transportEncryptionVersion == 3 && record.status == "sending" ? "failed" : record.status
+                    message.status = record.status
                     message.deliveredAt = record.deliveredAt; message.expiresAt = record.expiresAt
                     message.deletedAt = record.deletedAt; message.deviceID = record.deviceID; message.lastEventID = record.lastEventID
                     message.transportEncryptionVersion = record.transportEncryptionVersion
                     message.remoteRevision = record.remoteRevision
-                    message.isFavorite = record.isFavorite; message.forwardedFrom = record.forwardedFrom
-                    message.ciphertext = try encryption.encrypt(Data(record.text.utf8), authenticatedData: Data("luma-message-v1|\(message.id.uuidString)|\(message.conversationID.uuidString)".utf8)).bytes
+                    message.isFavorite = !record.deleted && record.isFavorite
+                    message.forwardedFrom = record.deleted ? nil : record.forwardedFrom
+                    message.ciphertext = try encryption.encrypt(record.deleted ? Data() : Data(record.text.utf8), authenticatedData: Data("luma-message-v1|\(message.id.uuidString)|\(message.conversationID.uuidString)".utf8)).bytes
                     context.insert(message)
                 }
-                for record in archive.attachments {
+                for record in archive.attachments where restoredContent.contains(record.messageID) {
                     let item = Attachment(messageID: record.messageID, type: record.type, path: "")
                     item.id = record.id
                     // Backup contains metadata, not attachment bytes. Never restore a stale local path.
@@ -270,7 +414,7 @@ struct BackupManager {
                                                                     authenticatedData: Data("luma-attachment-v1|\(item.id.uuidString)".utf8)).bytes
                     context.insert(item)
                 }
-                for record in archive.reactions {
+                for record in archive.reactions where restoredContent.contains(record.messageID) {
                     let item = Reaction(messageID: record.messageID, emoji: record.emoji, reactorID: record.reactorID)
                     item.id = record.id; context.insert(item)
                 }
@@ -286,7 +430,7 @@ struct BackupManager {
         }
         do { try Self.finishRestoreCleanup(marker, user: user, context: context, encryption: encryption,
                                            keychain: sessions?.keychain ?? KeychainManager()) }
-        catch { marker.state = RecoveryState.failed.rawValue; try? context.save(); throw error }
+        catch { marker.state = RecoveryState.failed.rawValue; try? context.save(); throw BackupError.cleanupRequired }
     }
 
     private func hasRetainedV4History(ownerID: UUID) throws -> Bool {
@@ -301,7 +445,7 @@ struct BackupManager {
         }) {
             if marker.dataCommitted {
                 do { try finishRestoreCleanup(marker, user: user, context: context, encryption: encryption, keychain: keychain) }
-                catch { marker.state = RecoveryState.failed.rawValue; try? context.save(); throw error }
+                catch { marker.state = RecoveryState.failed.rawValue; try? context.save(); throw BackupError.cleanupRequired }
             }
             else {
                 // The data transaction never committed; the old account remains intact.
@@ -320,8 +464,9 @@ struct BackupManager {
         let conversationIDs = Set(try context.fetch(FetchDescriptor<Conversation>()).filter({
             $0.ownerID == user.id
         }).map(\.id))
+        // Newly queued online attachments can exist after an interrupted cleanup.
         let messageIDs = Set(try context.fetch(FetchDescriptor<Message>()).filter({
-            conversationIDs.contains($0.conversationID)
+            conversationIDs.contains($0.conversationID) && $0.transportEncryptionVersion == nil
         }).map(\.id))
         let metadata = PrivateMetadataStore(context: context, encryption: encryption)
         for item in try context.fetch(FetchDescriptor<Attachment>()).filter({ messageIDs.contains($0.messageID) }) {
@@ -331,7 +476,7 @@ struct BackupManager {
         let plain = try encryption.decrypt(EncryptedData(bytes: payload), authenticatedData: cleanupBinding(marker))
         let accounts = try JSONDecoder().decode([String].self, from: plain)
         for account in accounts { try keychain.delete(account) }
-        try FileTransferService.purgeAccount(ownerID: marker.ownerID)
+        try FileTransferService(ownerID: marker.ownerID, encryption: encryption).removeOrphans(in: context)
         marker.state = RecoveryState.completed.rawValue
         marker.encryptedPayload = nil
         try context.save()
@@ -354,14 +499,14 @@ struct BackupManager {
         Data("luma-restore-cleanup-v1|\(marker.ownerID.uuidString)|\(marker.id.uuidString)".utf8)
     }
 
-    private func randomSalt() throws -> Data {
+    private nonisolated static func randomSalt() throws -> Data {
         var salt = Data(count: 16)
         let status = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
         guard status == errSecSuccess else { throw PasswordHashError.randomFailure }
         return salt
     }
 
-    private func backupKey(password: String, salt: Data, rounds: UInt32) throws -> SymmetricKey {
+    private nonisolated static func backupKey(password: String, salt: Data, rounds: UInt32) throws -> SymmetricKey {
         var bytes = Data(count: 32)
         let secret = Array(password.utf8CString)
         let status = bytes.withUnsafeMutableBytes { output in

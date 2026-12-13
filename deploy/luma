@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 APP_DIR=/opt/luma/app
+# The checkout may already contain an older CLI and recovery library.
+state=/opt/luma/config/restore-state
+if [[ -f $state/restore.sh && ${1:-} != status && ${1:-} != logs ]]; then
+    if [[ ${1:-} == restore && ${2:-} == recover ]]; then
+        shift
+        exec bash "$state/restore.sh" "$@"
+    fi
+    printf '存在未完成恢复，请先运行 luma restore recover。\n' >&2
+    exit 1
+fi
 source "$APP_DIR/deploy/lib.sh"
 require_install
 case ${1:-} in

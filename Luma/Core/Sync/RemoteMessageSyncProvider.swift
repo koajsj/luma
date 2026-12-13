@@ -31,7 +31,7 @@ struct RemoteSyncPage: Decodable {
 }
 
 /// Fetches server events without applying them as local MessageEvent values.
-/// Ack is deliberately separate: an unknown v3 envelope must not advance the cursor.
+/// Ack is deliberately separate: an unauthenticated envelope must not advance the cursor.
 struct RemoteMessageSyncProvider {
     let client: RemoteAPIClient
 
@@ -49,42 +49,60 @@ struct RemoteMessageSyncProvider {
 final class WebSocketTransport {
     private let client: RemoteAPIClient
     private let session: URLSession
-    private var task: URLSessionWebSocketTask?
 
     init(client: RemoteAPIClient, session: URLSession = RemoteAPIClient.ephemeralSession) {
         self.client = client
         self.session = session
     }
 
-    func connect(onHint: @escaping @Sendable () async -> Void) async throws {
+    func listen(onHint: @escaping @Sendable () -> Void) async {
+        var delay = 3
+        while !Task.isCancelled {
+            let started = ContinuousClock.now
+            do { try await connect(onHint: onHint) }
+            catch {
+                guard !Task.isCancelled else { return }
+                // A renewed access token is obtained by the normal HTTP path.
+                // Reconnects also recover events missed between socket lifetimes.
+                if started.duration(to: .now) >= .seconds(60) { delay = 3 }
+                onHint()
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
+                delay = min(60, delay * 2)
+            }
+        }
+    }
+
+    private func connect(onHint: @escaping @Sendable () -> Void) async throws {
+        struct Hint: Decodable { let deviceSeq: Int64? }
         let request = try await client.authenticatedWebSocketRequest()
         let socket = session.webSocketTask(with: request)
-        task = socket
+        socket.maximumMessageSize = 64 * 1024
         socket.resume()
-        defer { socket.cancel(with: .normalClosure, reason: nil); task = nil }
+        defer { socket.cancel(with: .normalClosure, reason: nil) }
         try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                socket.sendPing { error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume() }
+                }
+            }
+            onHint()
             while !Task.isCancelled {
                 let frame = try await socket.receive()
+                let payload: Data
                 switch frame {
-                case .string, .data: await onHint()
-                @unknown default: break
+                case .string(let text): payload = Data(text.utf8)
+                case .data(let data): payload = data
+                @unknown default: continue
+                }
+                // Presence and typing are transient and do not advance the cursor.
+                if (try? JSONDecoder().decode(Hint.self, from: payload))?.deviceSeq != nil {
+                    onHint()
                 }
             }
         } onCancel: {
             socket.cancel(with: .normalClosure, reason: nil)
         }
-    }
-
-    func disconnect() {
-        task?.cancel(with: .normalClosure, reason: nil)
-        task = nil
-    }
-}
-
-/// Existing local v1/v2 ciphertext is bound to local UUIDs and unavailable to peers.
-/// A future audited v3 envelope encoder must be injected before this can send.
-struct RemoteTransport {
-    func sendLocalMessage(_ event: MessageEvent) async throws {
-        throw RemoteError.onlineMessagesUnavailable
     }
 }

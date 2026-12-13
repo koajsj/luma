@@ -12,42 +12,61 @@ struct StorageManagementView: View {
     var mode: StorageManagementMode = .overview
     @Environment(SecurityManager.self) private var security
     @Environment(\.modelContext) private var context
-    @Query private var friends: [Friend]
-    @Query private var conversations: [Conversation]
-    @Query private var messages: [Message]
+    @Environment(\.scenePhase) private var scenePhase
     @Query private var cleanupStates: [CleanupState]
     @State private var backupPassword = ""
     @State private var backupURL: URL?
-    @State private var pendingRestore: Data?
+    @State private var preview: BackupManager.Preview?
     @State private var showingImporter = false
-    @State private var confirmingRestore = false
     @State private var confirmingCacheClear = false
-    @State private var busy = false
+    @State private var operation: Operation?
     @State private var notice: String?
     @State private var noticeIsError = false
+    @State private var usage: (messages: Int, avatars: Int64, backups: Int64)?
 
-    private var ownedConversations: [Conversation] { conversations.filter { $0.ownerID == user.id } }
-    private var ownedMessages: [Message] {
-        let ids = Set(ownedConversations.map(\.id))
-        return messages.filter { ids.contains($0.conversationID) }
+    private enum Operation: Equatable {
+        case create, verify(URL), restore(Data)
+
+        var progress: String {
+            switch self {
+            case .create: "正在加密本机数据…"
+            case .verify: "正在验证密码和备份内容…"
+            case .restore: "正在恢复并检查本机数据…"
+            }
+        }
     }
-    private var imageBytes: Int {
-        ((try? security.userProfile(user, context: context).avatar?.count) ?? 0) +
-            friends.filter { $0.ownerID == user.id }.reduce(0) { $0 + ((try? security.friendProfile($1, context: context).avatar?.count) ?? 0) }
-    }
-    private var cacheDirectory: URL { FileManager.default.temporaryDirectory.appendingPathComponent("LumaBackups", isDirectory: true) }
-    private var cacheBytes: Int {
-        (try? FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]))?
-            .reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) } ?? 0
+
+    private var busy: Bool { operation != nil }
+
+    private func loadUsage() {
+        guard mode != .backup else { return }
+        do {
+            let owner = user.id
+            let friends = try context.fetch(FetchDescriptor<Friend>(predicate: #Predicate { $0.ownerID == owner }))
+            let chats = try context.fetch(FetchDescriptor<Conversation>(predicate: #Predicate { $0.ownerID == owner }))
+            let ids = chats.map(\.id)
+            let count = try context.fetchCount(FetchDescriptor<Message>(predicate: #Predicate { ids.contains($0.conversationID) }))
+            let avatars = try friends.reduce(Int64(try security.userProfile(user, context: context).avatar?.count ?? 0)) {
+                $0 + Int64(try security.friendProfile($1, context: context).avatar?.count ?? 0)
+            }
+            let backups = try BackupManager.temporaryExports(for: user.userID).reduce(Int64(0)) {
+                $0 + Int64(try $1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }
+            usage = (count, avatars, backups)
+        } catch { usage = nil; noticeIsError = true; notice = LumaError.message(for: error) }
     }
 
     var body: some View {
         Form {
             if mode != .backup {
                 Section("本机用量") {
-                    LabeledContent("消息", value: "\(ownedMessages.count) 条")
-                    LabeledContent("头像图片", value: ByteCountFormatter.string(fromByteCount: Int64(imageBytes), countStyle: .file))
-                    LabeledContent("临时备份", value: ByteCountFormatter.string(fromByteCount: Int64(cacheBytes), countStyle: .file))
+                    if let usage {
+                        LabeledContent("消息记录", value: "\(usage.messages) 条")
+                        LabeledContent("头像图片", value: ByteCountFormatter.string(fromByteCount: usage.avatars, countStyle: .file))
+                        LabeledContent("临时备份", value: ByteCountFormatter.string(fromByteCount: usage.backups, countStyle: .file))
+                    } else {
+                        Button("重新读取本机用量") { loadUsage() }
+                    }
                 }
             }
             if mode == .overview {
@@ -63,26 +82,27 @@ struct StorageManagementView: View {
             if mode == .backup {
                 Section {
                     Label("备份你的 Luma 数据", systemImage: "externaldrive.badge.timemachine")
-                    Text("设置备份密码后，可创建或恢复本机数据。")
+                    Text("密码丢失将无法解密。备份不含附件原件、设备密钥或在线消息。")
                         .foregroundStyle(.secondary)
                 }
                 Section("加密备份") {
                     SecureField("备份密码（至少 8 位）", text: $backupPassword)
+                        .disabled(busy)
                     if backupURL == nil {
                         ContentUnavailableView {
                             Label("本次还没有生成备份", systemImage: "externaldrive.badge.plus")
                         } description: {
                             Text("输入备份密码后创建加密备份。")
                         } actions: {
-                            Button("创建备份") { createBackup() }
+                            Button("创建备份") { operation = .create }
                                 .disabled(backupPassword.count < 8 || busy)
                         }
                     } else if let backupURL {
-                        Button("重新创建备份") { createBackup() }
+                        Button("重新创建备份") { operation = .create }
                             .disabled(backupPassword.count < 8 || busy)
                         ShareLink(item: backupURL) { Label("导出 Luma 备份", systemImage: "square.and.arrow.up") }
                     }
-                    Button("恢复备份") { showingImporter = true }
+                    Button("选择备份并预览") { showingImporter = true }
                         .disabled(backupPassword.isEmpty || busy)
                     NavigationLink("备份说明") { BackupDetailsView() }
                     if cleanupStates.contains(where: { $0.ownerID == user.id && $0.operation == "backupRestore" && $0.dataCommitted && $0.state != "completed" }) {
@@ -101,26 +121,41 @@ struct StorageManagementView: View {
             if mode == .cache {
                 Section("缓存") {
                     Button("清理缓存", role: .destructive) { confirmingCacheClear = true }
-                    Text("仅清理由本页生成的临时加密备份文件；不会删除聊天、索引或密钥。")
+                    Text("仅清理当前账号的临时加密备份。已导出的文件及聊天记录不受影响。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if busy { ProgressView("正在处理") }
+        }
+        .disabled(busy)
+        .safeAreaInset(edge: .bottom) {
+            if let operation {
+                ProgressView(operation.progress)
+                    .padding().frame(maxWidth: .infinity).background(.regularMaterial)
+            }
         }
         .navigationTitle(mode == .overview ? "数据管理" : mode == .backup ? "备份与恢复" : "缓存管理")
-        .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.data]) { result in
-            do {
-                let url = try result.get()
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                pendingRestore = try Data(contentsOf: url)
-                confirmingRestore = true
-            } catch { noticeIsError = true; notice = LumaError.message(for: error) }
+        .onAppear { loadUsage() }
+        .onDisappear { clearSensitiveState() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { clearSensitiveState() }
         }
-        .confirmationDialog("替换当前账号本机数据？", isPresented: $confirmingRestore) {
-            Button("验证并恢复", role: .destructive) { restoreBackup() }
-            Button("取消", role: .cancel) { pendingRestore = nil }
-        } message: { Text("将验证备份密码和 UserID，再替换本机好友、会话和消息。当前数据可以先导出备份。") }
+        .task(id: operation) {
+            guard let operation else { return }
+            await perform(operation)
+        }
+        .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.data]) { result in
+            do { operation = .verify(try result.get()) }
+            catch { noticeIsError = true; notice = "无法读取所选文件，请检查文件权限。" }
+        }
+        .alert("替换当前账号本机数据？", isPresented: Binding(
+            get: { preview != nil && operation == nil },
+            set: { if !$0 { preview = nil } }
+        ), presenting: preview) { info in
+            Button("替换并恢复", role: .destructive) { operation = .restore(info.encryptedFile) }
+            Button("取消", role: .cancel) { preview = nil }
+        } message: { info in
+            Text("已验证 @\(user.userID) 的备份，包含 \(info.friends) 位好友、\(info.conversations) 个聊天、\(info.messages) 条未过期消息。恢复会替换当前本机数据和偏好设置，不能撤销。请先导出需要保留的数据。")
+        }
         .confirmationDialog("清理临时备份文件？", isPresented: $confirmingCacheClear) {
             Button("清理缓存", role: .destructive) { clearCache() }
             Button("取消", role: .cancel) { }
@@ -130,41 +165,58 @@ struct StorageManagementView: View {
         } message: { Text(notice ?? "") }
     }
 
-    private func createBackup() {
-        busy = true
-        defer { busy = false }
-        do {
-            let manager = BackupManager(context: context, encryption: try security.encryptionService(),
-                                        sessions: try security.sessionManager(context: context))
-            let data = try manager.export(user: user, password: backupPassword)
-            try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-            let url = cacheDirectory.appendingPathComponent("Luma-\(user.userID)-\(UUID().uuidString).lumabackup")
-            try data.write(to: url, options: .atomic)
-            backupURL = url
-            noticeIsError = false
-            notice = "加密备份已生成。请使用导出按钮保存文件，并妥善保管备份密码。"
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-        } catch { noticeIsError = true; notice = LumaError.message(for: error) }
+    private func clearSensitiveState() {
+        operation = nil
+        preview = nil
+        backupPassword = ""
     }
 
-    private func restoreBackup() {
-        guard let pendingRestore else { return }
-        busy = true
-        defer { busy = false; self.pendingRestore = nil }
+    private func perform(_ action: Operation) async {
+        defer { if !Task.isCancelled { operation = nil } }
         do {
-            try BackupManager(context: context, encryption: security.encryptionService(),
-                              sessions: security.sessionManager(context: context))
-                .restore(pendingRestore, password: backupPassword, into: user)
-            try security.reloadPreferences(for: user, context: context)
+            try Task.checkCancellation()
+            guard try security.currentUserID() == user.userID else { throw MessageStoreError.locked }
+            let generation = security.authorizationGeneration
+            let manager = BackupManager(context: context, encryption: try security.encryptionService(),
+                                        sessions: try security.sessionManager(context: context))
+            switch action {
+            case .create:
+                let url = try await manager.exportFile(user: user, password: backupPassword, security: security)
+                try Task.checkCancellation()
+                backupURL = url
+                notice = "加密备份已生成。请导出文件并妥善保管备份密码。"
+            case .verify(let url):
+                let info = try await BackupManager.preview(url: url, password: backupPassword, userID: user.userID)
+                try Task.checkCancellation()
+                guard generation == security.authorizationGeneration, try security.currentUserID() == user.userID else { throw MessageStoreError.locked }
+                preview = info
+                return
+            case .restore(let file):
+                do {
+                    try manager.restore(file, password: backupPassword, into: user)
+                } catch BackupError.cleanupRequired {
+                    // Data is already committed. Do not keep using the previous privacy settings.
+                    security.lock()
+                    throw BackupError.cleanupRequired
+                }
+                do { try security.reloadPreferences(for: user, context: context) }
+                catch { security.lock(); throw error }
+                notice = "恢复完成。请重新同步在线好友，并核对尚未验证的身份。"
+            }
+            backupPassword = ""
             noticeIsError = false
-            notice = "恢复完成。好友、会话和消息已重新使用本机主密钥加密。"
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-        } catch { noticeIsError = true; notice = LumaError.message(for: error) }
+        } catch {
+            guard !Task.isCancelled else { return }
+            noticeIsError = true
+            notice = LumaError.message(for: error)
+        }
     }
 
     private func clearCache() {
         do {
-            if FileManager.default.fileExists(atPath: cacheDirectory.path) { try FileManager.default.removeItem(at: cacheDirectory) }
+            try BackupManager.deleteTemporaryExports(for: user.userID)
+            loadUsage()
             backupURL = nil
             noticeIsError = false
             notice = "缓存已清理"
@@ -180,7 +232,7 @@ private struct BackupDetailsView: View {
                 Text("备份使用独立密码加密，不含账号密码验证值、PIN、登录状态或 Keychain 私钥。")
             }
             Section("恢复范围") {
-                Text("仅支持恢复当前 UserID。含在线消息、未发送队列或在线同步进度时暂不允许恢复，以免丢失远端事件。")
+                Text("只恢复当前 UserID 的本机资料、好友、聊天和附件描述。包含在线历史、未发送队列或同步进度时无法安全替换。Face ID、设备绑定和已核对的身份以本机为准。")
             }
         }
         .navigationTitle("备份说明")

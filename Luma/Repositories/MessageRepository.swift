@@ -88,8 +88,8 @@ struct LocalMessageRepository: MessageRepository {
             $0.messageID == message.id && $0.reactorID == reactorID
         }
         // A second tap removes the local reaction; only additions are transport-ready in this phase.
-        if existing?.emoji == emoji {
-            context.delete(existing!)
+        if let existing, existing.emoji == emoji {
+            context.delete(existing)
             try context.save()
             return nil
         }
@@ -111,9 +111,8 @@ struct LocalMessageRepository: MessageRepository {
     func purgeExpired(in conversation: Conversation) throws { try store.purgeExpired(in: conversation) }
 
     func markConversationRead(_ conversation: Conversation, preferences: PrivacyPreferences) throws -> [MessageEvent] {
-        let unread = try context.fetch(FetchDescriptor<Message>()).filter {
-            $0.conversationID == conversation.id && !$0.isMine && !$0.deleted && $0.readAt == nil
-        }
+        // An online create may still need its authenticated lastEventID on cursor replay.
+        let unread = try context.unreadMessages(in: conversation.id).filter { $0.transportEncryptionVersion == nil }
         let readerID = try context.fetch(FetchDescriptor<User>()).first { $0.id == conversation.ownerID }?.userID ?? "local"
         try store.markConversationRead(conversation, preferences: preferences)
         guard preferences.readReceipts else { return [] }
@@ -131,7 +130,7 @@ struct LocalMessageRepository: MessageRepository {
     }
 
     func apply(_ event: MessageEvent) throws {
-        let message = try context.fetch(FetchDescriptor<Message>()).first { $0.id == event.messageID }
+        let message = try context.message(id: event.messageID)
         if let message, message.lastEventID == event.id { return }
         try EventVerifier(context: context).verify(event, message: message)
         if event.kind == .newMessage {

@@ -1,13 +1,27 @@
 import Foundation
 import SwiftData
 
+@MainActor
+extension ModelContext {
+    func message(id: UUID) throws -> Message? {
+        try fetch(FetchDescriptor<Message>(predicate: #Predicate { $0.id == id })).first
+    }
+
+    func unreadMessages(in chatID: UUID) throws -> [Message] {
+        try fetch(FetchDescriptor<Message>(predicate: #Predicate {
+            $0.conversationID == chatID && !$0.isMine && !$0.deletedLocally && $0.readAt == nil
+        }))
+    }
+}
+
 enum MessageStoreError: LocalizedError {
-    case locked, missingCiphertext, editNotAllowed, unsupportedEncryptionVersion, historyEvidenceMissing
+    case locked, missingCiphertext, contentUnavailable, editNotAllowed, unsupportedEncryptionVersion, historyEvidenceMissing
 
     var errorDescription: String? {
         switch self {
         case .locked: "应用已锁定，请先解锁后读取消息"
         case .missingCiphertext: "消息数据不完整，无法显示"
+        case .contentUnavailable: "消息已删除或已过期"
         case .editNotAllowed: "只能编辑自己发送的文字消息"
         case .unsupportedEncryptionVersion: "此消息使用当前版本不支持的加密格式"
         case .historyEvidenceMissing: "缺少可验证的历史消息记录，已暂停同步并保留恢复数据。请勿清除本地数据。"
@@ -85,7 +99,8 @@ struct MessageStore {
               let revision = message.remoteRevision, revision >= 1,
               message.encryptionVersion == 1 else { throw MessageStoreError.historyEvidenceMissing }
         _ = try displayContent(for: message) // Validate existing local ciphertext before migration.
-        let existing = try context.fetch(FetchDescriptor<MessageTombstone>()).first { $0.messageID == message.id }
+        let messageID = message.id
+        let existing = try context.fetch(FetchDescriptor<MessageTombstone>(predicate: #Predicate { $0.messageID == messageID })).first
         if let existing {
             let prior = try tombstoneRecord(existing)
             guard existing.ownerID == owner.id, prior.conversationID == conversation.id,
@@ -112,13 +127,13 @@ struct MessageStore {
         message.ciphertext = try encryption.encrypt(Data(), authenticatedData: Self.binding(for: message)).bytes
         message.content = ""; message.isFavorite = false; message.replyToID = nil
         message.forwardedFrom = nil; message.expiresAt = nil
-        let attachments = try context.fetch(FetchDescriptor<Attachment>()).filter { $0.messageID == message.id }
+        let attachments = try context.fetch(FetchDescriptor<Attachment>(predicate: #Predicate { $0.messageID == messageID }))
         let sourceIDs = Set(attachments.map(\.id)).union([message.id])
         for attachment in attachments {
             try FileTransferService(ownerID: owner.id, encryption: encryption).delete(attachmentID: attachment.id)
             context.delete(attachment)
         }
-        for reaction in try context.fetch(FetchDescriptor<Reaction>()).filter({ $0.messageID == message.id }) {
+        for reaction in try context.fetch(FetchDescriptor<Reaction>(predicate: #Predicate { $0.messageID == messageID })) {
             context.delete(reaction)
         }
         for entry in try context.fetch(FetchDescriptor<SearchIndexEntry>()).filter({
@@ -219,7 +234,7 @@ struct MessageStore {
         guard try !context.fetch(FetchDescriptor<MessageTombstone>()).contains(where: { $0.messageID == messageID }) else {
             throw MessageStoreError.historyEvidenceMissing
         }
-        if try context.fetch(FetchDescriptor<Message>()).contains(where: { $0.id == messageID }) { return }
+        if try context.message(id: messageID) != nil { return }
         let message = Message(conversationID: conversation.id, type: attachmentDescriptor?.type ?? .text, isMine: isMine,
                               senderID: senderID, timestamp: date)
         message.id = messageID
@@ -252,13 +267,13 @@ struct MessageStore {
 
     func applyVerifiedRemoteEdit(messageID: UUID, plaintext: Data, revision: Int, at date: Date,
                                  eventID: UUID) throws {
-        guard let message = try context.fetch(FetchDescriptor<Message>()).first(where: { $0.id == messageID }),
+        guard let message = try context.message(id: messageID),
               [3, 4].contains(message.transportEncryptionVersion ?? 0) else { throw MessageRepositoryError.invalidEvent }
         if (message.remoteRevision ?? 1) >= revision { return }
         guard revision == (message.remoteRevision ?? 1) + 1 else { throw MessageRepositoryError.invalidEvent }
         // An authenticated late edit advances only the routing revision of a local
         // tombstone. Never restore content the user already removed or expired.
-        if !message.deleted {
+        if message.isContentAvailable {
             message.ciphertext = try encryption.encrypt(plaintext, authenticatedData: Self.binding(for: message)).bytes
         }
         message.editedAt = date
@@ -270,7 +285,7 @@ struct MessageStore {
 
     /// Future server policy may supply an edit deadline; nil means no local deadline.
     func edit(_ message: Message, content: String, deadline: Date? = nil) throws {
-        guard message.isMine, message.type == .text, !message.deleted,
+        guard message.isMine, message.type == .text, message.isContentAvailable,
               deadline.map({ Date.now <= $0 }) ?? true else { throw MessageStoreError.editNotAllowed }
         let value = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { throw MessageStoreError.editNotAllowed }
@@ -293,6 +308,7 @@ struct MessageStore {
 
     @discardableResult
     func forward(_ source: Message, to conversation: Conversation, senderID: String, completeLocally: Bool = true) throws -> Message {
+        guard source.isContentAvailable else { throw MessageStoreError.contentUnavailable }
         let text = try displayContent(for: source)
         let message = Message(conversationID: conversation.id, type: source.type, isMine: true, senderID: senderID)
         message.forwardedFrom = "来自其他聊天"
@@ -303,24 +319,10 @@ struct MessageStore {
         return message
     }
 
-    /// Local receipt state only. A future transport must authenticate remote acknowledgements before calling these.
-    func recordDelivered(_ message: Message, at date: Date = .now) throws {
-        guard message.isMine, message.deliveryStatus == .sent else { return }
-        message.deliveredAt = date; message.deliveryStatus = .delivered
-        try context.save()
-    }
-
-    func recordRemoteRead(_ message: Message, at date: Date = .now, receiptsEnabled: Bool) throws {
-        guard receiptsEnabled, message.isMine, message.deliveryStatus == .delivered else { return }
-        message.readAt = date; message.deliveryStatus = .read
-        try context.save()
-    }
-
     /// Opening a local conversation records local read time before any expiration deadline.
     func markConversationRead(_ conversation: Conversation, preferences: PrivacyPreferences, at date: Date = .now) throws {
-        let messages = try context.fetch(FetchDescriptor<Message>()).filter {
-            $0.conversationID == conversation.id && !$0.isMine && !$0.deleted && $0.readAt == nil
-        }
+        let messages = try context.unreadMessages(in: conversation.id)
+        guard !messages.isEmpty || conversation.unreadCount != 0 else { return }
         for message in messages {
             message.readAt = date
             message.deliveryStatus = .read
@@ -334,19 +336,40 @@ struct MessageStore {
     }
 
     func purgeExpired(in conversation: Conversation, at date: Date = .now) throws {
-        let expired = try context.fetch(FetchDescriptor<Message>()).filter {
-            $0.conversationID == conversation.id && $0.expiresAt.map { $0 <= date } == true
+        let chatID = conversation.id
+        let expired = try context.fetch(FetchDescriptor<Message>(predicate: #Predicate {
+            $0.conversationID == chatID && $0.expiresAt != nil
+        })).filter { $0.expiresAt.map { $0 <= date } == true }
+        guard !expired.isEmpty else { return }
+        do {
+            try removeExpired(expired, in: conversation, at: date)
+            try context.save()
+        } catch {
+            // A failed tombstone must not leave a partially erased row for autosave.
+            context.rollback()
+            throw error
         }
-        let ids = Set(expired.map(\.id))
-        for item in try context.fetch(FetchDescriptor<Attachment>()).filter({ ids.contains($0.messageID) }) {
-            try FileTransferService(ownerID: conversation.ownerID, encryption: encryption)
-                .delete(attachmentID: item.id)
-            for entry in try context.fetch(FetchDescriptor<SearchIndexEntry>()).filter({
-                $0.ownerID == conversation.ownerID && $0.sourceID == item.id
-            }) { context.delete(entry) }
-            context.delete(item)
+    }
+
+    private func removeExpired(_ expired: [Message], in conversation: Conversation, at date: Date) throws {
+        // v4 removes its related records only after authenticating the tombstone.
+        let ids = Set(expired.filter { $0.transportEncryptionVersion != 4 }.map(\.id))
+        if !ids.isEmpty {
+            let attachments = try context.fetch(FetchDescriptor<Attachment>()).filter { ids.contains($0.messageID) }
+            let sourceIDs = ids.union(attachments.map(\.id))
+            let files = FileTransferService(ownerID: conversation.ownerID, encryption: encryption)
+            for item in attachments {
+                try files.delete(attachmentID: item.id)
+                context.delete(item)
+            }
+            for item in try context.fetch(FetchDescriptor<Reaction>()) where ids.contains(item.messageID) {
+                context.delete(item)
+            }
+            for entry in try context.fetch(FetchDescriptor<SearchIndexEntry>())
+                where entry.ownerID == conversation.ownerID && sourceIDs.contains(entry.sourceID) {
+                context.delete(entry)
+            }
         }
-        for item in try context.fetch(FetchDescriptor<Reaction>()).filter({ ids.contains($0.messageID) }) { context.delete(item) }
         for message in expired {
             if message.transportEncryptionVersion == 4 {
                 // Keep only the author/routing/revision needed to authenticate late
@@ -359,7 +382,6 @@ struct MessageStore {
                 try retainV4Tombstone(for: message)
             } else { context.delete(message) }
         }
-        if !expired.isEmpty { try context.save() }
     }
 
     func draft(in conversation: Conversation) throws -> String {

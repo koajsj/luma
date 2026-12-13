@@ -12,24 +12,52 @@ struct FriendsView: View {
     @State private var selectedFriend: Friend?
     @State private var searchText = ""
 
-    private var friends: [Friend] { allFriends.filter { $0.ownerID == user.id }.sorted { security.friendDisplayName($0, context: context).localizedStandardCompare(security.friendDisplayName($1, context: context)) == .orderedAscending } }
-    private var visibleFriends: [Friend] {
-        guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return friends }
-        return friends.filter {
-            security.friendDisplayName($0, context: context).localizedStandardContains(searchText) ||
-                $0.userID.localizedStandardContains(searchText)
-        }
+    init(user: User) {
+        self.user = user
+        let owner = user.id
+        _allFriends = Query(filter: #Predicate<Friend> { $0.ownerID == owner })
+        _conversations = Query(filter: #Predicate<Conversation> { $0.ownerID == owner })
     }
-    private func isProtected(_ friend: Friend) -> Bool {
-        guard let conversation = conversations.first(where: { $0.ownerID == user.id && $0.friendID == friend.id }) else { return false }
-        return conversation.requiresUnlock == true || conversation.requiresPrivacyShield == true ||
-            (security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats)
+
+    private struct Row: Identifiable {
+        var friend: Friend
+        var name: String
+        var avatar: Data?
+        var changed: Bool
+        var online: Bool
+        var id: UUID { friend.id }
+    }
+
+    private var rows: [Row] {
+        let preferences = security.preferences
+        let protected = Set(conversations.filter {
+            $0.requiresUnlock == true || $0.requiresPrivacyShield == true ||
+                (preferences.privacyModeEnabled && preferences.privacyModeLockChats)
+        }.map(\.friendID))
+        let online = Set(presences.filter { $0.onlineStatus == .online }.map(\.friendID))
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Decrypt once per contact per pass, never from a sort comparator.
+        return allFriends.compactMap { friend -> Row? in
+            let profile = try? security.friendProfile(friend, context: context)
+            let restricted = profile?.privacyRestricted == true
+            let name = restricted ? "@\(friend.userID)" : profile?.displayName ?? "资料不可读取"
+            guard query.isEmpty || name.localizedStandardContains(query) ||
+                    friend.userID.localizedStandardContains(query) else { return nil }
+            return Row(friend: friend, name: name, avatar: restricted ? nil : profile?.avatar,
+                       changed: friend.sessionStatus == "identityKeyChanged",
+                       online: friend.remoteUserID == nil && !restricted && !protected.contains(friend.id) &&
+                           preferences.effectiveOnlineStatus && online.contains(friend.id))
+        }.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.friend.userID < $1.friend.userID : order == .orderedAscending
+        }
     }
 
     var body: some View {
+        let visible = rows
         NavigationStack {
             List {
-                if friends.isEmpty {
+                if allFriends.isEmpty {
                     ContentUnavailableView {
                         Label("还没有好友", systemImage: "person.2")
                     } description: {
@@ -38,7 +66,7 @@ struct FriendsView: View {
                         Button("添加好友") { showingAdd = true }
                             .buttonStyle(.borderedProminent)
                     }
-                } else if visibleFriends.isEmpty {
+                } else if visible.isEmpty {
                     ContentUnavailableView {
                         Label("没有找到好友", systemImage: "magnifyingglass")
                     } description: {
@@ -47,40 +75,38 @@ struct FriendsView: View {
                         Button("清除搜索") { searchText = "" }
                     }
                 } else {
-                    ForEach(visibleFriends) { friend in
+                    ForEach(visible) { row in
                         NavigationLink {
-                            ChatDetailView(user: user, friend: friend)
+                            ChatDetailView(user: user, friend: row.friend)
                         } label: {
                             HStack(spacing: 12) {
-                                AvatarView(name: security.friendDisplayName(friend, context: context), imageData: security.friendAvatar(friend, context: context))
-                                    .overlay(alignment: .bottomTrailing) {
-                                        if !isProtected(friend), security.preferences.effectiveOnlineStatus,
-                                           presences.first(where: { $0.friendID == friend.id })?.onlineStatus == .online {
-                                            Circle().fill(.green).frame(width: 11, height: 11)
-                                                .overlay(Circle().stroke(.background, lineWidth: 2))
-                                                .accessibilityLabel("在线 · 本地模拟")
-                                        }
-                                    }
+                                AvatarView(name: row.name, imageData: row.avatar).accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(security.friendDisplayName(friend, context: context)).font(.headline).lineLimit(1)
-                                    Text("@\(friend.userID)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                                    if !isProtected(friend), security.preferences.effectiveOnlineStatus,
-                                       presences.first(where: { $0.friendID == friend.id })?.onlineStatus == .online {
-                                        Text("在线 · 本地模拟").font(.caption2).foregroundStyle(.secondary)
+                                    Text(row.name).font(.headline).lineLimit(2)
+                                    if row.name != "@\(row.friend.userID)" {
+                                        Text("@\(row.friend.userID)").font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                    if row.changed {
+                                        Label("身份已变化，请重新核对", systemImage: "exclamationmark.shield")
+                                            .font(.footnote).foregroundStyle(.orange)
+                                    } else if row.online {
+                                        Text("在线 · 本地模拟").font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             }
                             .padding(.vertical, 3)
+                            .accessibilityElement(children: .combine)
                         }
-                        .swipeActions { Button { selectedFriend = friend } label: { Label("资料", systemImage: "person.crop.circle") } }
+                        .swipeActions { Button { selectedFriend = row.friend } label: { Label("资料", systemImage: "person.crop.circle") } }
+                        .accessibilityAction(named: "查看好友资料") { selectedFriend = row.friend }
                     }
                 }
             }
             .navigationTitle("好友")
             .searchable(text: $searchText, prompt: "搜索好友")
             .toolbar { Button { showingAdd = true } label: { Label("添加好友", systemImage: "person.badge.plus") } }
-            .sheet(isPresented: $showingAdd) { AddFriendView(user: user) }
-            .sheet(item: $selectedFriend) { friend in
+            .protectedSheet(isPresented: $showingAdd) { AddFriendView(user: user) }
+            .protectedSheet(item: $selectedFriend) { friend in
                 NavigationStack {
                     FriendProfileView(friend: friend)
                         .toolbar { Button("完成") { selectedFriend = nil } }
@@ -99,7 +125,6 @@ struct AddFriendView: View {
     @State private var searchID = ""
     @State private var nickname = ""
     @State private var errorMessage: String?
-    @State private var showingScanner = false
 
     private var viewModel: FriendsViewModel { FriendsViewModel(context: context) }
 
@@ -137,10 +162,9 @@ struct AddFriendView: View {
                 } footer: {
                     Text("本地联系人仅用于本机聊天交互。UserID 未经服务器验证，也不会向对方发送好友请求。")
                 }
-                Section("其他方式") {
-                    Button { showingScanner = true } label: { Label("扫描二维码", systemImage: "qrcode.viewfinder") }
-                    ShareLink(item: "Luma 本地邀请预览：UserID @\(user.userID)。当前尚未接入邀请服务。") {
-                        Label("邀请链接（预留）", systemImage: "link")
+                Section("分享") {
+                    ShareLink(item: "Luma UserID @\(user.userID)") {
+                        Label("分享我的 UserID", systemImage: "square.and.arrow.up")
                     }
                 }
             }
@@ -150,9 +174,6 @@ struct AddFriendView: View {
             .alert("无法添加", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("确认", role: .cancel) { errorMessage = nil }
             } message: { Text(errorMessage ?? "") }
-            .alert("扫码功能预留", isPresented: $showingScanner) {
-                Button("确认", role: .cancel) { }
-            } message: { Text("接入好友服务和二维码身份验证后启用。") }
         }
     }
 

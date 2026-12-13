@@ -21,7 +21,16 @@ struct RemoteAuthProvider {
 
     func register(user: User, baseURL: URL, nickname: String) async throws -> RemoteRegistration {
         guard try store.registration(for: user.userID) == nil else { throw RemoteError.server(409, "device_already_registered") }
-        let generation = try store.authenticationGeneration(for: user.userID)
+        let userID = user.userID, ownerID = user.id
+        let generation = try store.authenticationGeneration(for: userID)
+        func checkEnrollment() throws {
+            try Task.checkCancellation()
+            guard try store.authenticationGeneration(for: userID) == generation,
+                  try store.registration(for: userID) == nil,
+                  try context.fetch(FetchDescriptor<User>(predicate: #Predicate { $0.id == ownerID })).first === user else {
+                throw RemoteError.authenticationExpired
+            }
+        }
         guard let device = try localDevice(for: user),
               let identity = user.identityPublicKey,
               let devicePublic = device.publicKey else { throw AsymmetricKeyError.missing }
@@ -31,6 +40,7 @@ struct RemoteAuthProvider {
         let challenge: RemoteChallenge = try await client.json(RemoteChallenge.self, method: "POST",
                                                                path: "/auth/register/challenge", body: challengeBody,
                                                                authenticated: false)
+        try checkEnrollment()
         let prekeys = PreKeyManager(context: context, keychain: KeychainManager())
         let signed = try prekeys.signedKey(for: user)
         let authPublic = try signer.publicKey(for: user.userID)
@@ -55,20 +65,18 @@ struct RemoteAuthProvider {
                                                               path: "/auth/register", body: body, authenticated: false)
         let registration = RemoteRegistration(backendUserID: result.userID,
                                               backendDeviceID: result.deviceID, baseURL: baseURL)
-        guard try store.authenticationGeneration(for: user.userID) == generation,
-              try context.fetch(FetchDescriptor<User>()).contains(where: { $0.id == user.id }) else {
-            throw RemoteError.authenticationExpired
-        }
-        try Task.checkCancellation()
+        try checkEnrollment()
         try store.save(registration, for: user.userID)
         try await login(userID: user.userID)
         return registration
     }
 
     func login(userID: String) async throws {
-        try await revokePending(userID: userID)
-        guard let registration = try store.registration(for: userID) else { throw RemoteError.unregistered }
         let generation = try store.authenticationGeneration(for: userID)
+        try await revokePending(userID: userID)
+        try Task.checkCancellation()
+        guard try store.authenticationGeneration(for: userID) == generation else { throw RemoteError.authenticationExpired }
+        guard let registration = try store.registration(for: userID) else { throw RemoteError.unregistered }
         let client = try RemoteAPIClient(baseURL: registration.baseURL, userID: userID,
                                          store: store, signer: signer, session: session)
         let response = try await deviceToken(userID: userID, registration: registration, client: client)
@@ -80,6 +88,7 @@ struct RemoteAuthProvider {
             throw RemoteError.authenticationExpired
         }
         try store.save(response, for: userID)
+        defer { NotificationCenter.default.post(name: .remoteLoginChanged, object: userID) }
         if let user = try context.fetch(FetchDescriptor<User>()).first(where: { $0.userID == userID }) {
             try await V4PreKeyService(context: context, user: user, registration: registration,
                 client: client).ensurePublished()
@@ -110,8 +119,10 @@ struct RemoteAuthProvider {
         guard let registration = try store.registration(for: userID) else { throw RemoteError.unregistered }
         let client = try RemoteAPIClient(baseURL: registration.baseURL, userID: userID,
                                          store: store, signer: signer, session: session)
+        let generation = try store.authenticationGeneration(for: userID)
         let temporary = try await deviceToken(userID: userID, registration: registration, client: client)
         try await client.revoke(using: temporary.accessToken)
+        guard try store.authenticationGeneration(for: userID) == generation else { throw RemoteError.authenticationExpired }
         try store.clearRevocationPending(for: userID)
     }
 

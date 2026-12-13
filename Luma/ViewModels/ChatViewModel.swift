@@ -11,6 +11,27 @@ struct ChatViewModel {
                                             sessions: try security.sessionManager(context: context)) }
     }
 
+    func latestMessage(in chatID: UUID) throws -> Message? {
+        let now = Date.now
+        var fetch = FetchDescriptor<Message>(predicate: #Predicate {
+            $0.conversationID == chatID && !$0.deletedLocally && ($0.expiresAt ?? now) >= now
+        }, sortBy: [SortDescriptor(\.timestamp, order: .reverse), SortDescriptor(\.id, order: .reverse)])
+        fetch.fetchLimit = 1
+        return try context.fetch(fetch).first
+    }
+
+    func history(in chatID: UUID) throws -> [Message] {
+        try context.fetch(FetchDescriptor<Message>(predicate: #Predicate { $0.conversationID == chatID }))
+    }
+
+    func hasOnlineHistory(in chatID: UUID) throws -> Bool {
+        var fetch = FetchDescriptor<Message>(predicate: #Predicate {
+            $0.conversationID == chatID && $0.transportEncryptionVersion != nil
+        })
+        fetch.fetchLimit = 1
+        return try context.fetchCount(fetch) > 0
+    }
+
     func onlineAvailable(for user: User) -> Bool {
         guard (try? security.currentUserID()) == user.userID else { return false }
         let store = RemoteSessionStore()
@@ -20,17 +41,9 @@ struct ChatViewModel {
 
     func cleanAttachmentFiles(for user: User) throws {
         guard try security.currentUserID() == user.userID else { throw MessageStoreError.locked }
-        let conversationIDs = Set(try context.fetch(FetchDescriptor<Conversation>())
-            .filter { $0.ownerID == user.id }.map(\.id))
-        let messageIDs = Set(try context.fetch(FetchDescriptor<Message>())
-            .filter { conversationIDs.contains($0.conversationID) }.map(\.id))
-        let attachments = try context.fetch(FetchDescriptor<Attachment>())
-            .filter { messageIDs.contains($0.messageID) }
-        let queued = Set(try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>())
-            .filter { $0.ownerID == user.id }.map(\.messageID))
-        try FileTransferService(ownerID: user.id, encryption: security.encryptionService())
-            .removeOrphans(validAttachmentIDs: Set(attachments.map(\.id)),
-                pendingUploadIDs: Set(attachments.filter { queued.contains($0.messageID) }.map(\.id)))
+        let ownerID = user.id
+        try FileTransferService(ownerID: ownerID, encryption: security.encryptionService())
+            .removeOrphans(in: context)
     }
 
     private func remoteRepository(for user: User) throws -> RemoteMessageRepository {
@@ -43,22 +56,12 @@ struct ChatViewModel {
             registration: registration)
     }
 
-    func sendOnlineText(_ text: String, user: User, friend: Friend, conversation: Conversation) async throws {
-        try await remoteRepository(for: user).sendText(text, to: friend, in: conversation)
-    }
-
-    func syncOnline(user: User) async throws -> Int {
-        let repository = try remoteRepository(for: user)
-        try? await repository.retryOutgoing()
-        return try await repository.sync()
+    func sendOnlineText(_ text: String, user: User, friend: Friend, conversation: Conversation) throws {
+        try remoteRepository(for: user).enqueueText(text, to: friend, in: conversation)
     }
 
     func retryFailedOnline(_ messageID: UUID, user: User) async throws {
         try await remoteRepository(for: user).retryFailed(messageID)
-    }
-
-    func onlineIdentityFingerprint(user: User, friend: Friend) async throws -> String {
-        try await remoteRepository(for: user).identityFingerprint(for: friend)
     }
 
     func identityVerification(user: User, friend: Friend) async throws -> (fingerprint: String, safetyCode: String) {
@@ -66,8 +69,8 @@ struct ChatViewModel {
     }
 
     func sendOnlineAttachment(_ data: Data, name: String, type: MessageType,
-                              user: User, friend: Friend, conversation: Conversation) async throws {
-        try await remoteRepository(for: user).sendAttachment(data, name: name, type: type,
+                              user: User, friend: Friend, conversation: Conversation) throws {
+        try remoteRepository(for: user).enqueueAttachment(data, name: name, type: type,
                                                              to: friend, in: conversation)
     }
 
@@ -112,7 +115,10 @@ struct ChatViewModel {
         _ = try repository.send(conversationID: conversation.id, senderID: try security.currentUserID(), type: type, content: labels[type] ?? "模拟内容", replyToID: nil)
     }
 
-    func displayContent(for message: Message) throws -> String { try repository.displayContent(for: message) }
+    func displayContent(for message: Message) throws -> String {
+        guard message.isContentAvailable else { throw MessageStoreError.contentUnavailable }
+        return try repository.displayContent(for: message)
+    }
 
     func edit(_ message: Message, text: String) throws { _ = try repository.edit(message, content: text) }
     func saveDraft(_ text: String, in conversation: Conversation) throws { try repository.saveDraft(text, in: conversation) }
@@ -165,10 +171,16 @@ struct ChatViewModel {
         try repository.purgeExpired(in: conversation)
     }
 
-    func search(_ query: String, for user: User) throws -> [LocalSearchResult] {
+    func search(_ query: String, for user: User, conversationID: UUID?) async throws -> [LocalSearchResult] {
+        let generation = security.authorizationGeneration
+        let account = user.userID
         let service = SearchIndexService(context: context, encryption: try security.encryptionService(),
                                          sessions: try security.sessionManager(context: context))
-        try service.rebuild(for: user, lockAllChats: security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats)
-        return try service.search(query, for: user)
+        return try await service.searchCurrent(query, for: user, conversationID: conversationID) {
+            guard generation == security.authorizationGeneration, try security.currentUserID() == account,
+                  !(security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats) else {
+                throw MessageStoreError.locked
+            }
+        }
     }
 }

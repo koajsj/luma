@@ -7,7 +7,9 @@ Luma 是基于 SwiftUI、SwiftData 和 Apple 原生安全框架的一对一隐�
 ## 运行与联调
 
 - 使用 Xcode 26 打开 `Luma.xcodeproj`，选择 iOS 17 或更新版本。首次启动显示隐私介绍，完成后进入本地注册与 PIN 设置。
-- 默认聊天完全在本机。在线开发模式在设置中的技术详情进入，按 [本地联调指南](backend/LOCAL_DEVELOPMENT.md)启动 PostgreSQL、Redis 和后端；开发地址可由 `LUMA_DEV_API_URL` 注入，或在应用中输入受信任的 HTTPS 地址。
+- 未登记在线服务时，消息保存在本机。进入设置 → 隐私与安全 → 安全中心 → 安全与隐私报告 → 技术详情 → 开发服务器连接，按 [本地联调指南](backend/LOCAL_DEVELOPMENT.md)启动 PostgreSQL、Redis 和后端；开发地址可由 `LUMA_DEV_API_URL` 注入，或在应用中输入受信任的 HTTPS 地址。
+- 在线登录后，App 在前台解锁时根据 WebSocket 提示同步，定时补拉并重试待发消息。聊天菜单可切换新消息的发送方式，切回本地不会注销设备或清空队列。网络错误不会自动把在线消息转成本地消息。
+- 新在线附件原文件上限为 20 MiB。加密便携备份上限为 100 MB。附件和备份仍需在设备内存中处理，建议在更换设备前核实备份范围和恢复条件。
 - 后端代码、环境变量及启动方式见 [backend/README.md](backend/README.md)，实际 API 以 [OpenAPI](backend/openapi/openapi.yaml) 为准。
 - [VPS 部署指南](deploy/README_DEPLOY.md)提供 Docker Compose 配置；当前仓库不代表已有生产部署或 HTTPS 域名已完成验收。
 

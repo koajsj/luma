@@ -37,6 +37,11 @@ struct FriendPrivateProfile: Codable {
     var remark: String
     var privateNote: String?
     var privacyRestricted: Bool
+
+    var displayName: String {
+        let value = remark.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nickname : value
+    }
 }
 
 /// Encrypts private SwiftData metadata with the existing account master key.
@@ -104,9 +109,7 @@ struct PrivateMetadataStore {
     }
 
     func displayName(for friend: Friend) throws -> String {
-        let profile = try profile(for: friend)
-        let value = profile.remark.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? profile.nickname : value
+        try profile(for: friend).displayName
     }
 
     func saveRemark(_ value: String, for friend: Friend, persist: Bool = true) throws {

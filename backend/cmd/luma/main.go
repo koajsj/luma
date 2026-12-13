@@ -30,7 +30,11 @@ func main() {
 	if len(os.Args) != 1 && !migrateOnly {
 		log.Fatal("usage: luma [migrate]")
 	}
-	cfg, e := config.Load()
+	load := config.Load
+	if migrateOnly {
+		load = config.LoadMigration
+	}
+	cfg, e := load()
 	if e != nil {
 		log.Fatal(e)
 	}
@@ -78,22 +82,19 @@ func main() {
 	}
 	files, e := file.New(cfg, db)
 	if e != nil {
-		log.Fatal(e)
-	}
-	if e = files.Reconcile(ctx); e != nil {
-		log.Print("file reconciliation failed")
+		log.Fatal("storage initialization failed; check storage configuration and permissions")
 	}
 	go func() {
 		ticker := time.NewTicker(10 * time.Minute)
 		defer ticker.Stop()
 		for {
+			if err := files.Reconcile(ctx); err != nil && ctx.Err() == nil {
+				log.Print("file reconciliation failed")
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := files.Reconcile(ctx); err != nil {
-					log.Print("file reconciliation failed")
-				}
 			}
 		}
 	}()
@@ -166,21 +167,30 @@ func main() {
 		}
 		middleware.JSON(w, 200, map[string]string{"status": "ok"})
 	})
-	server := &http.Server{Addr: cfg.Addr, Handler: middleware.RequestID(mux), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	server := &http.Server{
+		Addr: cfg.Addr, Handler: middleware.RequestID(mux),
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
+	}
+	stopped := make(chan struct{})
 	go func() {
-		if cfg.TLSCert != "" {
-			e = server.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
-		} else {
-			e = server.ListenAndServe()
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			log.Print("HTTP server did not shut down cleanly")
 		}
-		if e != nil && e != http.ErrServerClosed {
-			log.Printf("server stopped: %v", e)
-			stop()
-		}
+		close(stopped)
 	}()
-	log.Printf("Luma backend listening on %s", cfg.Addr)
-	<-ctx.Done()
-	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = server.Shutdown(shutdown)
+	log.Print("Starting Luma backend")
+	if cfg.TLSCert != "" {
+		e = server.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
+	} else {
+		e = server.ListenAndServe()
+	}
+	if e != http.ErrServerClosed {
+		log.Fatal("HTTP server failed; check listener address and TLS configuration")
+	}
+	<-stopped
 }

@@ -50,6 +50,13 @@ func (h *Hub) Disconnect(device string) {
 	}
 }
 func (h *Hub) Notify(device string, seq int64) {
+	// Reconnecting clients fetch from their durable cursor.
+	h.mu.Lock()
+	connected := len(h.clients[device]) > 0
+	h.mu.Unlock()
+	if !connected {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var id, typ string
@@ -96,9 +103,6 @@ func (h *Hub) Presence(userID string) {
 	}
 }
 func (h *Hub) typing(r *http.Request, typ, cid string) {
-	if typ != "typing.started" && typ != "typing.stopped" {
-		return
-	}
 	i := middleware.Current(r)
 	var other string
 	e := h.DB.QueryRow(r.Context(), `SELECT m2.user_id FROM conversation_members m1
@@ -156,7 +160,14 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 	}
 	h.clients[device][c] = struct{}{}
 	h.mu.Unlock()
-	defer func() { h.mu.Lock(); delete(h.clients[device], c); h.mu.Unlock() }()
+	defer func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.clients[device], c)
+		if len(h.clients[device]) == 0 {
+			delete(h.clients, device)
+		}
+	}()
 	conn.SetReadLimit(1024)
 	_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(60 * time.Second)) })
