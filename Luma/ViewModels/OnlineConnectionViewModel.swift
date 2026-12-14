@@ -108,27 +108,39 @@ struct OnlineConnectionViewModel {
     }
 
     func syncConfirmedContacts() async throws -> Int {
-        let contacts = try await RemoteAccountRepository(client: client()).confirmedFriends()
+        let generation = security.authorizationGeneration
+        guard let registration = try store.registration(for: user.userID) else { throw RemoteError.unregistered }
+        let contacts = try await RemoteAccountRepository(client: client())
+            .confirmedFriends(excluding: registration.backendUserID)
         try requireCurrentAccount()
+        guard generation == security.authorizationGeneration else { throw MessageStoreError.locked }
         let ownerID = user.id
         let current = try context.fetch(FetchDescriptor<Friend>(predicate: #Predicate { $0.ownerID == ownerID }))
         let byID = Dictionary(grouping: current, by: \.userID)
+        let byRemote = Dictionary(grouping: current, by: \.remoteUserID)
         guard contacts.allSatisfy({ contact in
             let matches = byID[contact.userID] ?? []
-            return matches.count <= 1 && matches.first?.remoteUserID.map { $0 == contact.id } != false
-        }), Set(contacts.map(\.userID)).count == contacts.count else { throw RemoteError.invalidResponse }
+            return matches.count <= 1 && matches.first?.remoteUserID.map { $0 == contact.id } != false &&
+                byRemote[contact.id]?.allSatisfy { $0.userID == contact.userID } != false
+        }) else { throw RemoteError.invalidResponse }
         var added = 0
-        for contact in contacts {
-            if let existing = byID[contact.userID]?.first {
-                existing.remoteUserID = contact.id
-            } else {
-                let friend = try LocalRepository(context: context).addFriend(owner: user,
-                    userID: contact.userID, nickname: contact.nickname, encryption: try security.encryptionService())
-                friend.remoteUserID = contact.id
-                added += 1
+        do {
+            let local = LocalRepository(context: context)
+            for contact in contacts {
+                if let existing = byID[contact.userID]?.first {
+                    if existing.remoteUserID == nil { existing.remoteUserID = contact.id }
+                } else {
+                    let friend = try local.addFriend(owner: user, userID: contact.userID,
+                        nickname: contact.nickname, encryption: security.encryptionService(), persist: false)
+                    friend.remoteUserID = contact.id
+                    added += 1
+                }
             }
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
         }
-        try context.save()
         return added
     }
 

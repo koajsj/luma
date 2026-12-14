@@ -357,56 +357,92 @@ func (s Service) Delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
+const cleanupBatchSize = 512
+
+type cleanupItem struct {
+	id        pgtype.UUID
+	key       string
+	createdAt pgtype.Timestamptz
+}
+
+// Claim and revoke access in one bounded statement. UPDATE RETURNING does
+// not guarantee order, so sort its result before advancing the page cursor.
+func (s Service) claimStale(ctx context.Context, until time.Time, after cleanupItem) ([]cleanupItem, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rows, err := s.DB.Query(queryCtx, `WITH stale AS (
+		SELECT id FROM attachments
+		WHERE created_at <= $1::timestamptz
+		AND ($2::timestamptz IS NULL OR (created_at, id) > ($2, $3::uuid))
+		AND (status='deleted' OR (status IN ('pending','stored') AND created_at < $1-interval '10 minutes')
+			OR (status='verified' AND message_id IS NULL AND created_at < $1-interval '24 hours'))
+		ORDER BY created_at, id LIMIT $4 FOR UPDATE SKIP LOCKED
+	), claimed AS (
+		UPDATE attachments a SET status='deleted' FROM stale
+		WHERE a.id=stale.id RETURNING a.id, a.object_key, a.created_at
+	) SELECT id, object_key, created_at FROM claimed ORDER BY created_at, id`,
+		until, after.createdAt, after.id, cleanupBatchSize)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (cleanupItem, error) {
+		var i cleanupItem
+		err := row.Scan(&i.id, &i.key, &i.createdAt)
+		return i, err
+	})
+}
+
 // Reconcile is safe to repeat after interruption: access is revoked by the DB
 // tombstone first, then orphaned ciphertext objects are removed.
 func (s Service) Reconcile(ctx context.Context) error {
 	if s.Storage == nil {
 		return nil
 	}
-	// Lock the candidates and revoke access in one bounded statement, skipping
-	// rows still being published or linked to a message. Close the result
-	// before touching storage so the tombstones are durable even on failure.
-	rows, err := s.DB.Query(ctx, `WITH stale AS (
-		SELECT id FROM attachments
-		WHERE status='deleted' OR (status IN ('pending','stored') AND created_at < now()-interval '10 minutes')
-		OR (status='verified' AND message_id IS NULL AND created_at < now()-interval '24 hours')
-		ORDER BY created_at, id LIMIT 512 FOR UPDATE SKIP LOCKED
-	) UPDATE attachments a SET status='deleted' FROM stale
-	WHERE a.id=stale.id RETURNING a.id, a.object_key`)
-	if err != nil {
-		return err
-	}
-	type item struct {
-		id  pgtype.UUID
-		key string
-	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (item, error) {
-		var i item
-		err := row.Scan(&i.id, &i.key)
-		return i, err
-	})
-	if err != nil {
-		return err
-	}
 	var cleanupErr error
 	if local, ok := s.Storage.(LocalStorage); ok {
 		cleanupErr = local.discardAbandonedUploads(ctx)
 	}
-	var deleted []pgtype.UUID
-	for _, i := range items {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := s.Storage.Delete(ctx, i.key); err != nil {
-			cleanupErr = err
-			continue
-		}
-		deleted = append(deleted, i.id)
+
+	// Use a fixed database clock for the sweep. Never hold a connection
+	// while deleting objects, or revisit failed rows until the next sweep.
+	var until time.Time
+	queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := s.DB.QueryRow(queryCtx, "SELECT now()").Scan(&until)
+	cancel()
+	if err != nil {
+		return err
 	}
-	if len(deleted) > 0 {
-		if _, err := s.DB.Exec(ctx, "DELETE FROM attachments WHERE id = ANY($1::uuid[]) AND status='deleted'", deleted); err != nil {
+	var after cleanupItem
+	for {
+		items, err := s.claimStale(ctx, until, after)
+		if err != nil {
 			return err
 		}
+		var deleted []pgtype.UUID
+		for _, i := range items {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			deleteCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err := s.Storage.Delete(deleteCtx, i.key)
+			cancel()
+			if err != nil {
+				cleanupErr = err
+				continue
+			}
+			deleted = append(deleted, i.id)
+		}
+		if len(deleted) > 0 {
+			queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			_, err := s.DB.Exec(queryCtx, "DELETE FROM attachments WHERE id = ANY($1::uuid[]) AND status='deleted'", deleted)
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
+		if len(items) < cleanupBatchSize {
+			return cleanupErr
+		}
+		after = items[len(items)-1]
 	}
-	return cleanupErr
 }

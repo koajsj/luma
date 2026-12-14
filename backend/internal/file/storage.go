@@ -93,18 +93,35 @@ func (s S3Storage) Check(ctx context.Context) error {
 
 type LocalStorage struct{ Root string }
 
-func (s LocalStorage) Check(_ context.Context) error {
-	f, err := os.CreateTemp(s.stagingDir(), ".upload-ready-*")
+func (s LocalStorage) Check(ctx context.Context) error {
+	// A writable staging directory alone doesn't guarantee that uploads
+	// can be renamed into the ciphertext directory (permissions or EXDEV).
+	f, err := s.newUpload()
 	if err != nil {
 		return err
 	}
-	path := f.Name()
-	closeErr := f.Close()
-	removeErr := os.Remove(path)
-	if closeErr != nil {
-		return closeErr
+	defer f.discard()
+	if err := f.Close(); err != nil {
+		return err
 	}
-	return removeErr
+	f.File = nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	probe, err := os.CreateTemp(filepath.Dir(s.stagingDir()), ".upload-ready-*")
+	if err != nil {
+		return err
+	}
+	if err := probe.Close(); err != nil {
+		_ = os.Remove(probe.Name())
+		return err
+	}
+	if err := os.Rename(f.path, probe.Name()); err != nil {
+		_ = os.Remove(probe.Name())
+		return err
+	}
+	f.path = ""
+	return os.Remove(probe.Name())
 }
 
 func NewLocalStorage(root string) (LocalStorage, error) {

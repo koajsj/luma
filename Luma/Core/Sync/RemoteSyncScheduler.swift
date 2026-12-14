@@ -33,8 +33,7 @@ final class RemoteSyncScheduler {
         do {
             guard try security.currentUserID() == user.userID,
                   let registration = try store.registration(for: user.userID) else { return }
-            guard try store.tokens(for: user.userID) != nil,
-                  try !store.revocationPending(for: user.userID) else {
+            guard try store.tokens(for: user.userID) != nil else {
                 errorMessage = RemoteError.authenticationExpired.localizedDescription
                 return
             }

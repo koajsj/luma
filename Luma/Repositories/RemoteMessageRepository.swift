@@ -60,6 +60,7 @@ private extension RemoteMessageRepository {
         head.fetchLimit = 1
         while let item = try context.fetch(head).first {
             func checkEvent() throws {
+                try Task.checkCancellation()
                 guard security.authorizationGeneration == generation, item.modelContext === context,
                       !item.isDeleted, item.nextAttemptAt < paused else { throw CancellationError() }
             }
@@ -85,6 +86,13 @@ private extension RemoteMessageRepository {
             guard item.nextAttemptAt <= .now else { return }
             do {
                 let original = try localEvent(from: item)
+                // Check persisted routing against the authenticated intent even
+                // after a restart when the sealed wire request already exists.
+                guard original.eventID == item.eventID, original.messageID == item.messageID,
+                      original.actorDeviceID == device, original.actorUserID == registration.backendUserID,
+                      original.conversationID == queuedConversation.remoteID else {
+                    throw V4ProtocolError.invalidMessage
+                }
                 if original.kind == .read && !security.preferences.readReceipts {
                     // A sealed read can carry another device's only handshake. If it
                     // may already have advanced the chain, retain it without sending.
@@ -110,18 +118,11 @@ private extension RemoteMessageRepository {
                     bytes = try security.encryptionService().decrypt(EncryptedData(bytes: item.encryptedRequest),
                         authenticatedData: eventBinding(item))
                 } else {
-                    let decoded = original
-                    guard decoded.eventID == item.eventID, decoded.messageID == item.messageID,
-                          decoded.actorDeviceID == registration.backendDeviceID,
-                          decoded.actorUserID == registration.backendUserID else { throw V4ProtocolError.invalidMessage }
                     let targets: [V4SendTarget]
                     if let pending = try v4Vault.outgoingPending(userID: user.userID,
-                        deviceID: registration.backendDeviceID), pending.messageID == decoded.eventID {
+                        deviceID: registration.backendDeviceID), pending.messageID == original.eventID {
                         targets = []
                     } else {
-                        guard queuedConversation.remoteID == decoded.conversationID else {
-                            throw V4ProtocolError.untrustedIdentity
-                        }
                         try await v4Prekeys.ensurePublished()
                         let peer = try await v4Bundles(for: remoteUserID, fingerprint: pinned)
                         let own = try await v4Bundles(for: registration.backendUserID,
@@ -138,7 +139,7 @@ private extension RemoteMessageRepository {
                     if !targets.isEmpty {
                         try checkPausedRecipients(Set(targets.map(\.bundle.deviceID)), preparing: true)
                     }
-                    bytes = try v4Sessions.prepareEvent(decoded, targets: targets)
+                    bytes = try v4Sessions.prepareEvent(original, targets: targets)
                     item.encryptedRequest = try security.encryptionService().encrypt(bytes,
                         authenticatedData: eventBinding(item)).bytes
                     item.prepared = true
@@ -158,11 +159,7 @@ private extension RemoteMessageRepository {
                 try checkEvent()
                 try verifyV4PeerAccess(remoteUserID: remoteUserID, fingerprint: pinned)
                 try v4Sessions.recovery.acknowledgeApplication(item.eventID)
-                // Local state is applied only after an acknowledged request.
-                try applyOwnV4Event(original)
-                context.delete(item)
-                do { try context.save() }
-                catch { context.rollback(); throw error }
+                try applyOwnV4Event(original, acknowledging: item)
             } catch {
                 if error is CancellationError { throw error }
                 if case RemoteError.deviceRevoked = error { throw error }
@@ -335,7 +332,20 @@ private extension RemoteMessageRepository {
 }
 
 extension RemoteMessageRepository {
-    func applyOwnV4Event(_ event: V4EventEnvelope) throws {
+    func applyOwnV4Event(_ event: V4EventEnvelope, acknowledging item: V4PendingEvent? = nil) throws {
+        // Retry bookkeeping must never save a partially applied mutation. The
+        // business change and removal of its exact outbox row commit together.
+        do {
+            try applyLocalMutation(event)
+            if let item { context.delete(item) }
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    private func applyLocalMutation(_ event: V4EventEnvelope) throws {
         guard try security.currentUserID() == user.userID else { throw MessageStoreError.locked }
         guard let message = try context.message(id: event.messageID),
               message.transportEncryptionVersion == 4 else { throw V4ProtocolError.invalidMessage }
@@ -358,7 +368,6 @@ extension RemoteMessageRepository {
         case .reaction:
             try applyV4Reaction(event, to: message)
         }
-        do { try context.save() } catch { context.rollback(); throw error }
     }
 
     /// Includes locally queued operations so offline clicks never reuse a counter.
@@ -487,20 +496,29 @@ struct RemoteMessageRepository {
         }
     }
 
+    // Resolve again after suspension without loading every account's contacts and chats.
+    private func outgoingRoute(for item: OutgoingMessageQueueItem) throws -> (Message, Conversation, Friend) {
+        let owner = user.id
+        guard let message = try context.message(id: item.messageID) else { throw OutgoingQueueError.missing }
+        let chatID = message.conversationID
+        guard let conversation = try context.fetch(FetchDescriptor<Conversation>(predicate: #Predicate {
+            $0.id == chatID && $0.ownerID == owner
+        })).first else { throw DeviceSessionError.untrustedIdentity }
+        let friendID = conversation.friendID
+        guard let friend = try context.fetch(FetchDescriptor<Friend>(predicate: #Predicate {
+            $0.id == friendID && $0.ownerID == owner
+        })).first else { throw DeviceSessionError.untrustedIdentity }
+        return (message, conversation, friend)
+    }
+
     private func prepareOutgoing(_ item: OutgoingMessageQueueItem, text: Data) async throws -> Data {
         if let pending = try v4Vault.outgoingPending(userID: user.userID,
             deviceID: registration.backendDeviceID) {
             guard pending.messageID == item.messageID else { throw V4VaultError.pendingOperation }
             return pending.request
         }
-        guard let message = try context.message(id: item.messageID),
-              let conversation = try context.fetch(FetchDescriptor<Conversation>()).first(where: {
-                  $0.id == message.conversationID && $0.ownerID == user.id
-              }),
-              let friend = try context.fetch(FetchDescriptor<Friend>()).first(where: {
-                  $0.id == conversation.friendID && $0.ownerID == user.id
-              }),
-              let pinned = friend.identityFingerprint, !pinned.isEmpty else { throw DeviceSessionError.untrustedIdentity }
+        let (message, conversation, friend) = try outgoingRoute(for: item)
+        guard let pinned = friend.identityFingerprint, !pinned.isEmpty else { throw DeviceSessionError.untrustedIdentity }
         guard friend.sessionStatus != "identityKeyChanged" else { throw DeviceSessionError.identityKeyChanged }
         guard let remoteUserID = friend.remoteUserID else { throw DeviceSessionError.untrustedIdentity }
         let generation = security.authorizationGeneration
@@ -681,10 +699,15 @@ struct RemoteMessageRepository {
     private func v4Bundles(for remoteID: UUID, fingerprint: String) async throws -> [V4PreKeyBundle] {
         let publicBundles = try await v4Prekeys.bundles(for: remoteID,
             expectedAccountFingerprint: fingerprint, claim: false)
-        try checkPausedRecipients(Set(publicBundles.map(\.deviceID)))
+        // An existing prepared request may own the only initial envelope.
+        // Check before consuming any one-time keys, and again after I/O.
+        let local = registration.backendDeviceID
+        let candidates = Set(publicBundles.map(\.deviceID)).subtracting([local])
+        if !candidates.isEmpty { try checkPausedRecipients(candidates, preparing: true) }
         let missing = try publicBundles.filter { bundle in
-            try v4Vault.loadSession(userID: user.userID,
-                local: registration.backendDeviceID, remote: bundle.deviceID) == nil &&
+            guard bundle.deviceID != local else { return false }
+            return try v4Vault.loadSession(userID: user.userID,
+                local: local, remote: bundle.deviceID) == nil &&
                 v4Sessions.recovery.vault.find(remoteDevice: bundle.deviceID) == nil
         }
         if !missing.isEmpty {
@@ -776,12 +799,13 @@ struct RemoteMessageRepository {
     func identityFingerprint(for friend: Friend) async throws -> String {
         try verifyIdentityLookup(for: friend)
         let generation = security.authorizationGeneration, peerID = friend.userID
-        guard let contact = try await RemoteAccountRepository(client: client).confirmedFriends()
+        guard let contact = try await RemoteAccountRepository(client: client)
+            .confirmedFriends(excluding: registration.backendUserID)
             .first(where: { $0.userID == peerID }) else { throw RemoteError.server(403, "friendship_required") }
         func checkBinding() throws {
             guard generation == security.authorizationGeneration else { throw MessageStoreError.locked }
             try verifyIdentityLookup(for: friend)
-            guard friend.userID == peerID, contact.id != registration.backendUserID,
+            guard friend.userID == peerID,
                   friend.remoteUserID == nil || friend.remoteUserID == contact.id else {
                 throw DeviceSessionError.identityKeyChanged
             }
@@ -790,6 +814,10 @@ struct RemoteMessageRepository {
         let (fingerprint, _) = try await verifiedIdentityDirectory(for: contact.id)
         try checkBinding()
         if friend.remoteUserID == nil {
+            let owner = user.id, remote = contact.id
+            guard try context.fetchCount(FetchDescriptor<Friend>(predicate: #Predicate {
+                $0.ownerID == owner && $0.remoteUserID == remote
+            })) == 0 else { throw DeviceSessionError.identityKeyChanged }
             friend.remoteUserID = contact.id
             try context.save()
         }
@@ -947,13 +975,8 @@ struct RemoteMessageRepository {
         let generation = security.authorizationGeneration
         var sendTrust: [UUID: (userID: UUID, fingerprint: String)] = [:]
         try await outgoingQueue().drain(validate: { item in
-            guard let message = try context.message(id: item.messageID),
-                  let conversation = try context.fetch(FetchDescriptor<Conversation>()).first(where: {
-                      $0.id == message.conversationID && $0.ownerID == user.id
-                  }),
-                  let friend = try context.fetch(FetchDescriptor<Friend>()).first(where: {
-                      $0.id == conversation.friendID && $0.ownerID == user.id
-                  }), let saved = friend.identityFingerprint else { throw DeviceSessionError.untrustedIdentity }
+            let (_, _, friend) = try outgoingRoute(for: item)
+            guard let saved = friend.identityFingerprint else { throw DeviceSessionError.untrustedIdentity }
             let current = try await identityFingerprint(for: friend)
             guard saved == current, friend.sessionStatus != "identityKeyChanged" else {
                 throw DeviceSessionError.identityKeyChanged
@@ -1065,22 +1088,26 @@ struct RemoteMessageRepository {
                                        preparing: Bool = false) throws {
         let owner = user.id, local = registration.backendDeviceID, paused = Date.distantFuture
         let messages = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>(predicate: #Predicate {
-            $0.ownerID == owner && $0.backendDeviceID == local && $0.prepared && $0.state != "sent"
+            $0.ownerID == owner && $0.backendDeviceID == local && $0.prepared && $0.state != "sent" &&
+                (preparing || $0.state == "recipientRevoked")
         }))
-        for item in messages where preparing || item.state == "recipientRevoked" {
+        let events = try context.fetch(FetchDescriptor<V4PendingEvent>(predicate: #Predicate {
+            $0.ownerID == owner && $0.backendDeviceID == local && $0.prepared &&
+                (preparing || $0.nextAttemptAt >= paused)
+        }))
+        guard !messages.isEmpty || !events.isEmpty else { return }
+        let recipients = try targets()
+        for item in messages {
             let blocked = try Self.recipientIDs(in: outgoingQueue().requestBytes(item))
-            if try !targets().isDisjoint(with: blocked) {
+            if !recipients.isDisjoint(with: blocked) {
                 if item.state == "recipientRevoked" { throw OutgoingQueueError.recipientRevoked }
                 throw V4VaultError.pendingOperation
             }
         }
-        let events = try context.fetch(FetchDescriptor<V4PendingEvent>(predicate: #Predicate {
-            $0.ownerID == owner && $0.backendDeviceID == local && $0.prepared
-        }))
-        for item in events where preparing || item.nextAttemptAt >= paused {
+        for item in events {
             let bytes = try security.encryptionService().decrypt(EncryptedData(bytes: item.encryptedRequest),
                                                                    authenticatedData: eventBinding(item))
-            guard try targets().isDisjoint(with: Self.recipientIDs(in: bytes)) else {
+            guard try recipients.isDisjoint(with: Self.recipientIDs(in: bytes)) else {
                 if item.nextAttemptAt >= paused { throw OutgoingQueueError.recipientRevoked }
                 throw V4VaultError.pendingOperation
             }
@@ -1307,6 +1334,7 @@ struct RemoteMessageRepository {
                 // MessageStore advances its revision without restoring plaintext.
                 try store.applyVerifiedRemoteEdit(messageID: messageID, plaintext: Data(body.text.utf8),
                     revision: revision, at: time, eventID: event.eventID)
+                try context.save()
             }
         case "message.delivered", "message.read":
             if event.type == "message.read" {

@@ -60,7 +60,10 @@ struct RemoteSessionStore {
     }
 
     func tokens(for userID: String) throws -> RemoteTokens? {
-        guard let bytes = try keychain.read("remote.tokens.\(userID)") else { return nil }
+        // Logout records this marker before deleting the credentials. A crash
+        // between the two writes must not leave usable tokens for manual requests.
+        guard let bytes = try keychain.read("remote.tokens.\(userID)"),
+              try !revocationPending(for: userID) else { return nil }
         return try JSONDecoder().decode(RemoteTokens.self, from: bytes)
     }
 
@@ -90,12 +93,15 @@ struct RemoteSessionStore {
     }
 
     func clearRevocationPending(for userID: String) throws {
+        // An interrupted logout may have left credentials behind. Never make
+        // them visible again when the server-side revocation completes.
+        try keychain.delete("remote.tokens.\(userID)")
         try keychain.delete("remote.revoke-pending.\(userID)")
     }
 
     func clearAll(for userID: String) throws {
         try clearTokens(for: userID)
-        try clearRevocationPending(for: userID)
+        try keychain.delete("remote.revoke-pending.\(userID)")
         try keychain.delete("remote.registration.\(userID)")
         try keychain.delete("remote.auth-private.\(userID)")
     }

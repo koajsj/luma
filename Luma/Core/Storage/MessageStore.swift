@@ -265,6 +265,7 @@ struct MessageStore {
         try context.save()
     }
 
+    /// The caller saves the revision together with the rest of its sync or outbox operation.
     func applyVerifiedRemoteEdit(messageID: UUID, plaintext: Data, revision: Int, at date: Date,
                                  eventID: UUID) throws {
         guard let message = try context.message(id: messageID),
@@ -280,7 +281,6 @@ struct MessageStore {
         message.remoteRevision = revision
         message.lastEventID = eventID
         try retainV4Tombstone(for: message)
-        try context.save()
     }
 
     /// Future server policy may supply an edit deadline; nil means no local deadline.

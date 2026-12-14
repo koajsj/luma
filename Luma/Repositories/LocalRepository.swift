@@ -50,7 +50,8 @@ struct LocalRepository {
         return user
     }
 
-    func addFriend(owner: User, userID: String, nickname: String, encryption: EncryptionService) throws -> Friend {
+    func addFriend(owner: User, userID: String, nickname: String, encryption: EncryptionService,
+                   persist: Bool = true) throws -> Friend {
         let id = try Self.normalizedUserID(userID)
         guard id != owner.userID else { throw LocalDataError.selfFriend }
         let ownerID = owner.id
@@ -64,7 +65,7 @@ struct LocalRepository {
         try PrivateMetadataStore(context: context, encryption: encryption).saveProfile(
             FriendPrivateProfile(nickname: friend.nickname, avatar: nil, remark: "", privateNote: nil,
                                  privacyRestricted: false), for: friend, persist: false)
-        try context.save()
+        if persist { try context.save() }
         return friend
     }
 

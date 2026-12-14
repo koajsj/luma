@@ -65,8 +65,18 @@ struct RemoteAccountRepository {
         try await client.json([RemoteFriendRequest].self, path: "/friend/requests")
     }
 
-    func confirmedFriends() async throws -> [RemoteConfirmedFriend] {
-        try await client.json([RemoteConfirmedFriend].self, path: "/friends")
+    @MainActor
+    func confirmedFriends(excluding accountID: UUID) async throws -> [RemoteConfirmedFriend] {
+        let contacts = try await client.json([RemoteConfirmedFriend].self, path: "/friends")
+        var ids = Set<UUID>(), names = Set<String>()
+        for contact in contacts {
+            guard contact.id != accountID, contact.userID != client.userID,
+                  try LocalRepository.normalizedUserID(contact.userID) == contact.userID,
+                  ids.insert(contact.id).inserted, names.insert(contact.userID).inserted else {
+                throw RemoteError.invalidResponse
+            }
+        }
+        return contacts
     }
 
     func accept(_ requestID: UUID) async throws {

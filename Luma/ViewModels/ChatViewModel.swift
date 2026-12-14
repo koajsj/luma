@@ -93,6 +93,14 @@ struct ChatViewModel {
     }
 
     func markOnlineRead(_ conversation: Conversation, user: User) async throws {
+        guard try security.currentUserID() == user.userID, conversation.ownerID == user.id else {
+            throw MessageStoreError.locked
+        }
+        // Explicit sign-out is local-only. A Keychain read failure must not
+        // silently consume the unread state and lose the receipt intent.
+        guard try RemoteSessionStore().tokens(for: user.userID) != nil else {
+            return try markRead(conversation)
+        }
         try await remoteRepository(for: user).markRead(conversation)
     }
 

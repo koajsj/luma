@@ -259,12 +259,14 @@ private struct ChatThread: View {
     @Query private var allFriends: [Friend]
     @Query private var presences: [UserPresence]
     @Query private var page: [Message]
+    let chatID: UUID
     let limit: Int
     let loadOlder: () -> Void
 
     init(user: User, friend: Friend, chatID: UUID, limit: Int, loadOlder: @escaping () -> Void) {
         self.user = user
         self.friend = friend
+        self.chatID = chatID
         self.limit = limit
         self.loadOlder = loadOlder
         let ownerID = user.id, friendID = friend.id
@@ -302,7 +304,7 @@ private struct ChatThread: View {
     @Environment(RemoteSyncScheduler.self) private var syncScheduler
     @State private var savingDraft: Task<Void, Never>?
     @State private var draftDirty = false
-    @State private var openingID: UUID?
+    @State private var opening: AttachmentRequest?
     @State private var initializedMode = false
     @State private var visible = false
     @State private var selectedAttachmentPhoto: PhotosPickerItem?
@@ -315,12 +317,12 @@ private struct ChatThread: View {
 
     private var viewModel: ChatViewModel { ChatViewModel(context: context, security: security) }
 
-    private var conversation: Conversation? { conversations.first { $0.ownerID == user.id && $0.friendID == friend.id } }
+    private var conversation: Conversation? { conversations.first { $0.id == chatID && $0.friendID == friend.id } }
     private var messages: [Message] {
         page.prefix(limit).reversed().filter { $0.isContentAvailable || $0.deletedForEveryone }
     }
     private var needsChatUnlock: Bool { conversation?.requiresUnlock == true || conversation?.requiresPrivacyShield == true || (security.preferences.privacyModeEnabled && security.preferences.privacyModeLockChats) }
-    private var canViewChat: Bool { !needsChatUnlock || chatUnlocked }
+    private var canViewChat: Bool { conversation != nil && (!needsChatUnlock || chatUnlocked) }
     private var chatActive: Bool {
         visible && scenePhase == .active && security.phase == .unlocked && security.activeUserID == user.userID && canViewChat &&
         !privacyShield.hidesContent(using: security.preferences)
@@ -517,6 +519,7 @@ private struct ChatThread: View {
         }
         .onDisappear {
             visible = false
+            opening = nil
             persistDraft()
             privacyShield.setVisibleConversation(nil, protected: false)
         }
@@ -526,12 +529,22 @@ private struct ChatThread: View {
             updateVisiblePrivacyShield()
         }
         .onChange(of: conversation?.id) { _, _ in loadDraftIfAllowed() }
-        .onChange(of: messages.filter(\.isContentAvailable).map(\.id)) { _, ids in
-            if let preview = attachmentPreview, !ids.contains(preview.id) { attachmentPreview = nil }
-            if let replyTo, !replyTo.isContentAvailable { self.replyTo = nil }
-            if let editing, !editing.isContentAvailable { self.editing = nil; editText = "" }
-            if let forwarding, !forwarding.isContentAvailable { self.forwarding = nil }
-            markVisibleRead()
+        // A delayed delivery may sort outside this page. Conversely, paging
+        // or receiving another message does not invalidate an open attachment.
+        .onChange(of: conversation?.unreadCount) { old, new in
+            if (new ?? 0) > (old ?? 0) { markVisibleRead() }
+        }
+        .onChange(of: attachmentPreview?.message.canStayPresented) { _, available in
+            if available == false { attachmentPreview = nil }
+        }
+        .onChange(of: replyTo?.canStayPresented) { _, available in
+            if available == false { replyTo = nil }
+        }
+        .onChange(of: editing?.canStayPresented) { _, available in
+            if available == false { editing = nil; editText = "" }
+        }
+        .onChange(of: forwarding?.canStayPresented) { _, available in
+            if available == false { forwarding = nil }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -563,7 +576,7 @@ private struct ChatThread: View {
         chatPIN = ""
         draftLoaded = false
         draft = ""
-        openingID = nil
+        opening = nil
         if needsChatUnlock || security.phase != .unlocked || scenePhase == .background {
             editText = ""
             editing = nil
@@ -634,7 +647,7 @@ private struct ChatThread: View {
                     .padding(.horizontal)
             }
 
-            if openingID != nil { ProgressView("正在读取附件").font(.footnote) }
+            if opening != nil { ProgressView("正在读取附件").font(.footnote) }
             timeline
 
             if let replyTo {
@@ -734,15 +747,17 @@ private struct ChatThread: View {
     }
 
     private func openAttachment(_ message: Message) {
-        guard chatActive, openingID == nil else { return }
-        openingID = message.id
+        guard chatActive, opening == nil else { return }
+        let request = AttachmentRequest(messageID: message.id)
+        opening = request
         Task {
-            defer { openingID = nil }
+            defer { if opening == request { opening = nil } }
+            guard opening == request, chatActive, message.canStayPresented else { return }
             do {
                 let result = try await viewModel.downloadOnlineAttachment(message, user: user)
-                guard chatActive, openingID == message.id, message.isContentAvailable else { return }
-                attachmentPreview = AttachmentPreview(id: message.id, data: result.0, name: result.1, type: result.2)
-            } catch { if chatActive { featureNote = LumaError.message(for: error) } }
+                guard chatActive, opening == request, message.canStayPresented else { return }
+                attachmentPreview = AttachmentPreview(message: message, data: result.0, name: result.1, type: result.2)
+            } catch { if chatActive, opening == request { featureNote = LumaError.message(for: error) } }
         }
     }
 
@@ -926,10 +941,19 @@ private struct ChatThread: View {
 
     private func markVisibleRead() {
         guard chatActive, let conversation else { return }
-        if onlineMode {
+        // The composer mode controls new sends, not existing v4 receipts.
+        if conversation.remoteID != nil {
+            let generation = security.authorizationGeneration
             Task {
-                do { try await viewModel.markOnlineRead(conversation, user: user) }
-                catch { featureNote = LumaError.message(for: error) }
+                guard chatActive, generation == security.authorizationGeneration,
+                      self.conversation === conversation else { return }
+                do {
+                    try await viewModel.markOnlineRead(conversation, user: user)
+                } catch {
+                    if chatActive, generation == security.authorizationGeneration {
+                        featureNote = LumaError.message(for: error)
+                    }
+                }
             }
             return
         }
@@ -1089,8 +1113,18 @@ private struct ImportedPhoto: Transferable {
     }
 }
 
+private extension Message {
+    var canStayPresented: Bool { modelContext != nil && !isDeleted && isContentAvailable }
+}
+
+private struct AttachmentRequest: Equatable {
+    let id = UUID()
+    let messageID: UUID
+}
+
 private struct AttachmentPreview: Identifiable {
-    let id: UUID
+    let id = UUID()
+    let message: Message
     let data: Data
     let name: String
     let type: MessageType
@@ -1295,7 +1329,7 @@ private struct ChatAttachmentsView: View {
     }
     @State private var preview: AttachmentPreview?
     @Environment(\.scenePhase) private var scenePhase
-    @State private var loadingID: UUID?
+    @State private var loading: AttachmentRequest?
     @State private var errorMessage: String?
 
     private var attachments: [Message] {
@@ -1315,17 +1349,19 @@ private struct ChatAttachmentsView: View {
             }
             ForEach(attachments) { message in
                 Button {
-                    guard message.transportEncryptionVersion == 4 else { return }
-                    loadingID = message.id
+                    guard message.transportEncryptionVersion == 4, loading == nil else { return }
+                    let request = AttachmentRequest(messageID: message.id)
+                    loading = request
                     Task {
-                        defer { loadingID = nil }
+                        defer { if loading == request { loading = nil } }
+                        guard loading == request, scenePhase == .active, message.canStayPresented else { return }
                         do {
                             let result = try await ChatViewModel(context: context, security: security)
                                 .downloadOnlineAttachment(message, user: user)
-                            guard loadingID == message.id, scenePhase == .active, security.phase == .unlocked,
-                                  security.activeUserID == user.userID, message.isContentAvailable else { return }
-                            preview = AttachmentPreview(id: message.id, data: result.0, name: result.1, type: result.2)
-                        } catch { errorMessage = LumaError.message(for: error) }
+                            guard loading == request, scenePhase == .active, security.phase == .unlocked,
+                                  security.activeUserID == user.userID, message.canStayPresented else { return }
+                            preview = AttachmentPreview(message: message, data: result.0, name: result.1, type: result.2)
+                        } catch { if loading == request { errorMessage = LumaError.message(for: error) } }
                     }
                 } label: {
                     HStack(spacing: 12) {
@@ -1340,19 +1376,19 @@ private struct ChatAttachmentsView: View {
                             }
                         }
                         Spacer()
-                        if loadingID == message.id { ProgressView() }
+                        if loading?.messageID == message.id { ProgressView() }
                     }
                 }
-                .disabled(message.transportEncryptionVersion != 4 || loadingID != nil)
+                .disabled(message.transportEncryptionVersion != 4 || loading != nil)
             }
         }
         .navigationTitle("媒体与文件")
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { preview = nil; loadingID = nil }
+            if phase != .active { preview = nil; loading = nil }
         }
-        .onDisappear { loadingID = nil }
-        .onChange(of: attachments.map(\.id)) { _, ids in
-            if let preview, !ids.contains(preview.id) { self.preview = nil }
+        .onDisappear { loading = nil }
+        .onChange(of: preview?.message.canStayPresented) { _, available in
+            if available == false { preview = nil }
         }
         .protectedSheet(item: $preview) { AttachmentPreviewView(preview: $0) }
         .alert("附件无法打开", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {

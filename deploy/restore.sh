@@ -44,12 +44,18 @@ cleanup_committed() {
 # After Caddy is allowed to accept requests, a failed external probe must
 # never rewind the database. Recovery may only finish publishing and cleanup.
 finish_publication() {
+    # A power loss must not erase the no-rewind marker after accepting writes.
+    # Also flush it on recover if an earlier sync failed.
+    sync -f "$state" || return 1
     start_proxy && health >/dev/null || return 1
     : > "$state/committed" || return 1
     cleanup_committed
 }
 
 publish_backend() {
+    # Data and the journal can live on different filesystems. Persist the
+    # storage switch before a durable marker can allow publication on restart.
+    sync -f /opt/luma/data || return 1
     : > "$state/publishing" || return 1
     finish_publication
 }
@@ -82,6 +88,7 @@ recover_previous() {
     if [[ -f $state/db-mutating ]]; then
         [[ -f $state/snapshot-complete && -f $state/previous-db.age &&
            -f $state/previous-db-key-id ]] || return 1
+        sync -f "$state" || return 1
         backup_identity_args "$(cat "$state/previous-db-key-id")"
         compose up -d postgres --wait || return 1
         backup_decrypt "$state/previous-db.age" |
@@ -186,15 +193,16 @@ require_split_database_version "$version" || die '旧代码不支持权限分离
 
 # The extracted storage coexists with the old directory until the new service
 # passes readiness. Reserve room for extraction, database restore and WAL.
-db_bytes=$(compose exec -T postgres psql -U luma -d luma -Atc "SELECT pg_database_size('luma')")
-data_free=$(df -PB1 /opt/luma/data | awk 'NR==2 {print $4}')
-config_free=$(df -PB1 /opt/luma/config | awk 'NR==2 {print $4}')
-data_device=$(stat -c %d /opt/luma/data)
-config_device=$(stat -c %d /opt/luma/config)
 if [[ $format == 2 ]]; then db_archive=$backup/postgres.dump.age; else db_archive=$backup/postgres.dump; fi
 archive_bytes=$(stat -c %s "$db_archive")
-python3 - "$storage_bytes" "$db_bytes" "$archive_bytes" "$data_free" "$config_free" "$data_device" "$config_device" <<'PY' ||
-    die '可用磁盘空间不足，恢复未开始。'
+require_restore_space() {
+    local extraction_bytes=$1 db_bytes data_free config_free data_device config_device
+    db_bytes=$(compose exec -T postgres psql -U luma -d luma -Atc "SELECT pg_database_size('luma')")
+    data_free=$(df -PB1 /opt/luma/data | awk 'NR==2 {print $4}')
+    config_free=$(df -PB1 /opt/luma/config | awk 'NR==2 {print $4}')
+    data_device=$(stat -c %d /opt/luma/data)
+    config_device=$(stat -c %d /opt/luma/config)
+    if ! python3 - "$extraction_bytes" "$db_bytes" "$archive_bytes" "$data_free" "$config_free" "$data_device" "$config_device" <<'PY'
 import sys
 storage, database, archive, data_free, config_free = map(int, sys.argv[1:6])
 reserve = 512 * 1024 * 1024
@@ -206,6 +214,11 @@ if (min(storage, database, archive, data_free, config_free) < 0
         or config_free < snapshot_room + reserve):
     raise SystemExit(1)
 PY
+    then
+        die '可用磁盘空间不足或无法核实，未替换数据库或密文目录。'
+    fi
+}
+require_restore_space "$storage_bytes"
 if [[ ${LUMA_RESTORE_CONFIRMED:-} != 1 ]]; then
     ( : </dev/tty ) 2>/dev/null || die '恢复会替换数据库和密文目录，需交互确认。'
     if [[ ${LUMA_RESTORE_KEEP_CODE:-0} == 1 ]]; then expected='RESTORE CURRENT CODE';
@@ -283,6 +296,9 @@ if [[ ${LUMA_ROLLBACK_SNAPSHOT:-0} == 1 ]]; then
     snapshot=$(LUMA_UPDATE_SNAPSHOT=1 bash "$APP_DIR/deploy/backup.sh")
     services_stopped=1
     printf '回滚前备份已完成：%s\n' "$snapshot"
+    # The fresh rollback snapshot may share the data/config filesystem.
+    # Extraction has already consumed its space, so do not count it twice.
+    require_restore_space 0
 fi
 mv "$state_tmp" "$state"
 state_tmp=''
@@ -296,6 +312,7 @@ backup_identity_args "$(cat "$state/previous-db-key-id")"
 backup_decrypt "$state/previous-db.age" |
     check_database_archive || die '原数据库快照验证失败。'
 : > "$state/snapshot-complete"
+sync -f "$state"
 
 if [[ -n ${2:-} ]]; then
     config_tmp=$(mktemp /opt/luma/config/.env.restore.XXXXXX)
@@ -307,6 +324,7 @@ if [[ -n ${2:-} ]]; then
 fi
 if [[ $version != "$current" ]]; then git -C "$APP_DIR" reset --hard "$version"; fi
 : > "$state/db-mutating"
+sync -f "$state"
 compose exec -T postgres dropdb -U luma --if-exists luma
 compose exec -T postgres createdb -U luma -O luma luma
 # Restore with the backup identity, not the key used for the compensation snapshot.
@@ -314,6 +332,7 @@ if [[ $format == 2 ]]; then backup_identity_args "$(cat "$backup/BACKUP_KEY_ID")
 backup_data postgres.dump |
     compose exec -T postgres pg_restore --exit-on-error -U luma -d luma --no-owner --no-acl
 : > "$state/storage-mutating"
+sync -f "$state"
 root mv "$STORAGE_DIR" "$old_storage"
 root mv "$stage/storage" "$STORAGE_DIR"
 root chown -R 10001:10001 "$STORAGE_DIR"
