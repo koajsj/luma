@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import os
 
 enum RemoteError: LocalizedError {
     case invalidURL, insecureURL, unregistered, invalidResponse, authenticationExpired, deviceRevoked
@@ -13,7 +14,11 @@ enum RemoteError: LocalizedError {
         case .unregistered: "此设备尚未在服务器登记"
         case .invalidResponse: "服务器响应格式无效"
         case .authenticationExpired: "设备会话已失效，请重新登录在线账号"
-        case .deviceRevoked: "此设备已从服务器撤销，在线会话已清除"
+        case .deviceRevoked: "此设备已被撤销，在线访问已停用。本机聊天记录将保留。"
+        case .server(400, "invalid_attachment"): "服务器无法关联原附件。请保留本机副本，核对发送状态后重试。"
+        case .server(429, "too_many_open_uploads"): "尚未关联消息的附件过多，请等待已有上传完成或过期后重试。"
+        case .server(503, "object_missing"), .server(503, "ciphertext_mismatch"): "服务器附件缺失或校验失败，请保留本机副本并稍后重试。"
+        case .server(503, "file_transfer_busy"): "附件传输繁忙，请稍后重试。"
         case .server(426, _): "当前版本无法继续在线同步，请更新 Luma 后重试"
         case .server(409, "v4_prekeys_exhausted"): "对方设备的一次性安全密钥已用完，请对方打开 Luma 后重试"
         case .server: LumaError.network.localizedDescription
@@ -21,10 +26,38 @@ enum RemoteError: LocalizedError {
     }
 }
 
-struct RemoteRegistration: Codable {
+/// Transport acknowledgement only. Peer authentication is handled by the v4 session.
+struct StorageReceipt: Decodable {
+    let messageID: UUID?
+    let eventID: UUID?
+    let controlID: UUID?
+    let status: String
+
+    static func validate(_ data: Data, id: UUID, field: KeyPath<Self, UUID?>,
+                         statuses: Set<String> = ["stored", "already_stored"]) throws {
+        guard let receipt = try? JSONDecoder().decode(Self.self, from: data),
+              receipt[keyPath: field] == id,
+              [receipt.messageID, receipt.eventID, receipt.controlID].compactMap({ $0 }).count == 1,
+              statuses.contains(receipt.status) else {
+            throw RemoteError.invalidResponse
+        }
+    }
+}
+
+struct RemoteRegistration: Codable, Equatable {
     let backendUserID: UUID
     let backendDeviceID: UUID
     let baseURL: URL
+}
+
+struct RemoteDeviceCleanup: Codable {
+    let registration: RemoteRegistration
+    let authenticationGeneration: Data?
+    let invalidatedGeneration: Data
+    enum Phase: String, Codable {
+        case recorded, tokensCleared, queueBlocked, keysCleared, recordsCleared, filesCleared, completed
+    }
+    var phase: Phase = .recorded
 }
 
 struct RemoteTokens: Codable {
@@ -48,6 +81,30 @@ struct RemoteChallenge: Decodable {
 struct RemoteSessionStore {
     let keychain: KeychainManager
 
+    private struct Scope: Hashable {
+        let keychain: KeychainManager
+        let userID: String
+
+        var account: String { "remote.device-cleanup.\(userID)" }
+
+        var checkpointURL: URL {
+            let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("LumaRemoteDeviceCleanup", isDirectory: true)
+            let binding = Data("\(keychain.service)\u{0}\(userID)".utf8)
+            let name = Data(SHA256.hash(data: binding)).base64URLEncodedString()
+            return directory.appendingPathComponent(name)
+        }
+    }
+
+    private struct InitialCheckpoint: Codable {
+        let keychainService: String
+        let userID: String
+        let cleanup: RemoteDeviceCleanup
+    }
+
+    // Serialize both stores. Retain an in-process barrier if neither write succeeds.
+    private static let cleanupLock = OSAllocatedUnfairLock(initialState: [Scope: RemoteDeviceCleanup]())
+
     init(keychain: KeychainManager = KeychainManager()) { self.keychain = keychain }
 
     func registration(for userID: String) throws -> RemoteRegistration? {
@@ -56,6 +113,7 @@ struct RemoteSessionStore {
     }
 
     func save(_ registration: RemoteRegistration, for userID: String) throws {
+        guard try deviceCleanup(for: userID) == nil else { throw RemoteError.deviceRevoked }
         try keychain.save(JSONEncoder().encode(registration), account: "remote.registration.\(userID)")
     }
 
@@ -63,11 +121,13 @@ struct RemoteSessionStore {
         // Logout records this marker before deleting the credentials. A crash
         // between the two writes must not leave usable tokens for manual requests.
         guard let bytes = try keychain.read("remote.tokens.\(userID)"),
-              try !revocationPending(for: userID) else { return nil }
+              try !revocationPending(for: userID),
+              try deviceCleanup(for: userID) == nil else { return nil }
         return try JSONDecoder().decode(RemoteTokens.self, from: bytes)
     }
 
     func save(_ response: RemoteTokenResponse, for userID: String) throws {
+        guard try deviceCleanup(for: userID) == nil else { throw RemoteError.deviceRevoked }
         let value = RemoteTokens(accessToken: response.accessToken, refreshToken: response.refreshToken,
                                  expiresAt: Date().addingTimeInterval(TimeInterval(response.expiresIn)))
         try keychain.save(JSONEncoder().encode(value), account: "remote.tokens.\(userID)")
@@ -79,9 +139,89 @@ struct RemoteSessionStore {
     }
 
     func clearTokens(for userID: String) throws {
-        try keychain.save(Data(UUID().uuidString.utf8), account: "remote.auth-generation.\(userID)")
+        let cleanup = try deviceCleanup(for: userID)
+        let generation = cleanup?.invalidatedGeneration ?? Data(UUID().uuidString.utf8)
+        defer {
+            // Cleanup has its own single wake. Reposting on every failed step
+            // would immediately restart the scheduler in a loop.
+            if cleanup == nil { NotificationCenter.default.post(name: .remoteLoginChanged, object: userID) }
+        }
+        try keychain.save(generation, account: "remote.auth-generation.\(userID)")
         try keychain.delete("remote.tokens.\(userID)")
-        NotificationCenter.default.post(name: .remoteLoginChanged, object: userID)
+    }
+
+    func deviceCleanup(for userID: String) throws -> RemoteDeviceCleanup? {
+        let scope = Scope(keychain: keychain, userID: userID)
+        return try Self.cleanupLock.withLock { pending in
+            if let intent = pending[scope] {
+                try persistInitialCleanup(intent, scope: scope)
+                pending.removeValue(forKey: scope)
+                return intent
+            }
+            // The Keychain record owns phase advancement. The file only holds
+            // the initial intent, so a restart never rewinds a committed phase.
+            if let data = try keychain.read(scope.account) {
+                return try JSONDecoder().decode(RemoteDeviceCleanup.self, from: data)
+            }
+            let data: Data
+            do { data = try Data(contentsOf: scope.checkpointURL) }
+            catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile, POSIXError.ENOENT { return nil }
+            let checkpoint = try JSONDecoder().decode(InitialCheckpoint.self, from: data)
+            let cleanup = checkpoint.cleanup
+            let generation = try authenticationGeneration(for: userID)
+            let current = try registration(for: userID)
+            guard checkpoint.keychainService == keychain.service, checkpoint.userID == userID,
+                  cleanup.phase == .recorded,
+                  current == cleanup.registration || (current == nil && generation == cleanup.invalidatedGeneration),
+                  generation == cleanup.authenticationGeneration || generation == cleanup.invalidatedGeneration else {
+                throw KeychainError.invalidData
+            }
+            return cleanup
+        }
+    }
+
+    func markDeviceCleanup(_ cleanup: RemoteDeviceCleanup, for userID: String) throws {
+        let scope = Scope(keychain: keychain, userID: userID)
+        try Self.cleanupLock.withLock { pending in
+            guard cleanup.phase == .recorded else {
+                try keychain.save(JSONEncoder().encode(cleanup), account: scope.account)
+                return
+            }
+            pending[scope] = cleanup
+            try persistInitialCleanup(cleanup, scope: scope)
+            pending.removeValue(forKey: scope)
+        }
+    }
+
+    private func persistInitialCleanup(_ cleanup: RemoteDeviceCleanup, scope: Scope) throws {
+        // Publish the fallback before touching the Keychain marker. Only
+        // routing IDs and generation values are included in the checkpoint.
+        let fallback: Result<Void, Error> = Result {
+            let file = scope.checkpointURL
+            var directory = file.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.complete])
+            var attributes = URLResourceValues()
+            attributes.isExcludedFromBackup = true
+            try directory.setResourceValues(attributes)
+            let checkpoint = InitialCheckpoint(keychainService: keychain.service, userID: scope.userID, cleanup: cleanup)
+            try JSONEncoder().encode(checkpoint).write(to: file, options: [.atomic, .completeFileProtection])
+        }
+        do { try keychain.save(JSONEncoder().encode(cleanup), account: scope.account) }
+        catch { try fallback.get() }
+    }
+
+    func clearDeviceCleanup(for userID: String) throws {
+        let scope = Scope(keychain: keychain, userID: userID)
+        try Self.cleanupLock.withLock { pending in
+            // Keep the completed Keychain barrier until the older copy is
+            // gone and clients created during cleanup have been invalidated.
+            do { try FileManager.default.removeItem(at: scope.checkpointURL) }
+            catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile, POSIXError.ENOENT {}
+            try keychain.save(Data(UUID().uuidString.utf8), account: "remote.auth-generation.\(userID)")
+            try keychain.delete(scope.account)
+            pending.removeValue(forKey: scope)
+        }
     }
 
     func revocationPending(for userID: String) throws -> Bool {
@@ -189,6 +329,8 @@ final class RemoteAPIClient {
     let baseURL: URL
     let userID: String
     private let store: RemoteSessionStore
+    private let authenticationGeneration: Data?
+    private let registration: RemoteRegistration?
     private let signer: RemoteDeviceSigner
     private let session: URLSession
 
@@ -201,8 +343,20 @@ final class RemoteAPIClient {
         self.baseURL = baseURL
         self.userID = userID
         self.store = store
+        self.authenticationGeneration = try store.authenticationGeneration(for: userID)
+        self.registration = try store.registration(for: userID)
         self.signer = signer
         self.session = session ?? Self.ephemeralSession
+    }
+
+    // A token refresh may span sign-out and another login for the same UserID.
+    // Never let an old client borrow the new session or apply its late response.
+    func requireCurrentSession() throws {
+        try Task.checkCancellation()
+        guard try store.deviceCleanup(for: userID) == nil,
+              try store.authenticationGeneration(for: userID) == authenticationGeneration else {
+            throw RemoteError.authenticationExpired
+        }
     }
 
     @MainActor
@@ -212,13 +366,17 @@ final class RemoteAPIClient {
         var request = try makeRequest(method, path: path, body: body, contentType: contentType, extraHeaders: extraHeaders)
         if authenticated {
             let tokens = try await validTokens()
+            try requireCurrentSession()
             try authorize(&request, token: tokens.accessToken)
         }
         try Task.checkCancellation()
         // Token refresh can suspend. Recheck repository authorization immediately
         // before handing the request to URLSession, not just before encryption.
         try beforeTransmission?()
-        return try await perform(request, authenticated: authenticated)
+        try requireCurrentSession()
+        let data = try await perform(request, authenticated: authenticated)
+        try requireCurrentSession()
+        return data
     }
 
     /// Used only to revoke a logged-out device after a fresh device-signed challenge.
@@ -227,13 +385,15 @@ final class RemoteAPIClient {
         var request = try makeRequest("POST", path: "/auth/revoke", body: nil,
                                       contentType: "application/json", extraHeaders: [:])
         try authorize(&request, token: accessToken)
-        _ = try await perform(request, authenticated: true)
+        try requireCurrentSession()
+        _ = try await perform(request, authenticated: true, temporaryToken: accessToken)
     }
 
     @MainActor
-    private func perform(_ request: URLRequest, authenticated: Bool) async throws -> Data {
+    private func perform(_ request: URLRequest, authenticated: Bool, temporaryToken: String? = nil) async throws -> Data {
         let (data, response) = try await session.data(for: request)
-        return try validate(data, response: response, request: request, authenticated: authenticated)
+        return try validate(data, response: response, request: request, authenticated: authenticated,
+                            temporaryToken: temporaryToken)
     }
 
     @MainActor
@@ -241,31 +401,64 @@ final class RemoteAPIClient {
         var request = try makeRequest("GET", path: "/files/\(id.uuidString.lowercased())/content",
                                       body: nil, contentType: "application/octet-stream", extraHeaders: [:])
         try authorize(&request, token: try await validTokens().accessToken)
-        try Task.checkCancellation()
+        try requireCurrentSession()
         try beforeTransmission()
         let (file, response) = try await session.download(for: request, delegate: APIRequestPolicy())
-        defer { try? FileManager.default.removeItem(at: file) }
-        try Task.checkCancellation()
-        let bytes = try await AttachmentReader.read(file, limit: V4AttachmentCrypto.maxCiphertextSize)
-        return EncryptedData(bytes: try validate(bytes, response: response, request: request, authenticated: true))
+        let bytes: Data
+        do {
+            bytes = try await AttachmentReader.read(file, limit: V4AttachmentCrypto.maxCiphertextSize)
+            _ = try validate(bytes, response: response, request: request, authenticated: true)
+            try requireCurrentSession()
+        } catch {
+            try FileManager.default.removeItem(at: file)
+            throw error
+        }
+        try FileManager.default.removeItem(at: file)
+        return EncryptedData(bytes: bytes)
     }
 
     @MainActor
-    private func validate(_ data: Data, response: URLResponse, request: URLRequest, authenticated: Bool) throws -> Data {
+    private func validate(_ data: Data, response: URLResponse, request: URLRequest, authenticated: Bool,
+                          temporaryToken: String? = nil) throws -> Data {
         guard let http = response as? HTTPURLResponse else { throw RemoteError.invalidResponse }
-        if http.statusCode == 401 && authenticated {
-            if case .server(_, "device_revoked") = Self.serverError(http.statusCode, data: data) {
-                guard let current = try store.tokens(for: userID),
-                      request.value(forHTTPHeaderField: "Authorization") == "Bearer \(current.accessToken)" else {
-                    throw RemoteError.authenticationExpired
-                }
-                try store.clearTokens(for: userID)
+        if http.statusCode == 401 {
+            if authenticated, case .server(_, "device_revoked") = Self.serverError(http.statusCode, data: data) {
+                try recordDeviceRevocation(request: request, temporaryToken: temporaryToken)
                 throw RemoteError.deviceRevoked
             }
-            throw RemoteError.authenticationExpired
+            if authenticated { throw RemoteError.authenticationExpired }
         }
         guard (200...299).contains(http.statusCode) else { throw Self.serverError(http.statusCode, data: data) }
         return data
+    }
+
+    @MainActor
+    private func recordDeviceRevocation(request: URLRequest, refreshToken: String? = nil,
+                                        temporaryToken: String? = nil) throws {
+        // Cancellation after a response must not discard a valid revocation.
+        guard try store.deviceCleanup(for: userID) == nil,
+              try store.authenticationGeneration(for: userID) == authenticationGeneration,
+              let registration, registration.baseURL == baseURL,
+              try store.registration(for: userID) == registration else { throw RemoteError.authenticationExpired }
+        if let refreshToken {
+            guard try store.tokens(for: userID)?.refreshToken == refreshToken else { throw RemoteError.authenticationExpired }
+        } else if let temporaryToken {
+            guard try store.revocationPending(for: userID), request.url?.path == "/v1/auth/revoke",
+                  request.value(forHTTPHeaderField: "Authorization") == "Bearer \(temporaryToken)" else {
+                throw RemoteError.authenticationExpired
+            }
+        } else {
+            guard let token = try store.tokens(for: userID)?.accessToken,
+                  request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)" else {
+                throw RemoteError.authenticationExpired
+            }
+        }
+        // Persist the cleanup intent before invalidating the credential. The marker
+        // itself hides tokens and prevents enrollment even if a later write fails.
+        defer { NotificationCenter.default.post(name: .remoteLoginChanged, object: userID) }
+        try store.markDeviceCleanup(RemoteDeviceCleanup(registration: registration,
+            authenticationGeneration: authenticationGeneration,
+            invalidatedGeneration: Data(UUID().uuidString.utf8)), for: userID)
     }
 
     func json<T: Decodable>(_ type: T.Type, method: String = "GET", path: String,
@@ -283,7 +476,7 @@ final class RemoteAPIClient {
         guard let tokens = try store.tokens(for: userID), tokens.expiresAt > Date().addingTimeInterval(30) else {
             throw RemoteError.authenticationExpired
         }
-        try Task.checkCancellation()
+        try requireCurrentSession()
         try authorize(&request, token: tokens.accessToken)
         guard let url = request.url, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw RemoteError.invalidURL }
         components.scheme = components.scheme == "https" ? "wss" : "ws"
@@ -292,6 +485,7 @@ final class RemoteAPIClient {
     }
 
     private func validTokens() async throws -> RemoteTokens {
+        try requireCurrentSession()
         guard let tokens = try store.tokens(for: userID) else { throw RemoteError.authenticationExpired }
         if tokens.expiresAt > Date().addingTimeInterval(30) { return tokens }
         let key = baseURL.absoluteString + "|" + userID + "|" +
@@ -305,20 +499,19 @@ final class RemoteAPIClient {
         // A caller may have read the old token just before a completed refresh.
         // Recheck under the coordinator before ever sending a single-use token.
         guard let tokens = try store.tokens(for: userID) else { throw RemoteError.authenticationExpired }
+        try requireCurrentSession()
         if tokens.refreshToken != expected.refreshToken { return tokens }
         let body = try JSONEncoder().encode(["refreshToken": tokens.refreshToken])
         var request = try makeRequest("POST", path: "/auth/refresh", body: body, contentType: "application/json", extraHeaders: [:])
         try authorize(&request, token: tokens.refreshToken, bearer: false)
-        let (data, response) = try await session.data(for: request)
+        let sentRequest = request
+        let (data, response) = try await session.data(for: sentRequest)
         guard let http = response as? HTTPURLResponse else { throw RemoteError.invalidResponse }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 {
                 if case .server(_, "device_revoked") = Self.serverError(http.statusCode, data: data) {
                     try await MainActor.run {
-                        guard try store.tokens(for: userID)?.refreshToken == tokens.refreshToken else {
-                            throw RemoteError.authenticationExpired
-                        }
-                        try store.clearTokens(for: userID)
+                        try recordDeviceRevocation(request: sentRequest, refreshToken: tokens.refreshToken)
                     }
                     throw RemoteError.deviceRevoked
                 }
@@ -334,6 +527,7 @@ final class RemoteAPIClient {
     private func commitRefresh(_ renewed: RemoteTokenResponse, replacing tokens: RemoteTokens) throws -> RemoteTokens {
         // Logout/device cleanup also runs on MainActor. With no suspension between
         // the check and save, a removed session cannot be recreated by this response.
+        try requireCurrentSession()
         guard let current = try store.tokens(for: userID) else { throw RemoteError.authenticationExpired }
         guard current.refreshToken == tokens.refreshToken else { return current }
         try store.save(renewed, for: userID)

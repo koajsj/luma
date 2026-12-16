@@ -99,6 +99,14 @@ struct BackupManager {
     private struct ReactionRecord: Codable { var id: UUID; var messageID: UUID; var emoji: String; var reactorID: String }
     private struct Envelope: Codable { var format: String; var rounds: UInt32; var salt: Data; var ciphertext: Data }
 
+    // Never encode this intermediate value. Capture models synchronously so edits
+    // cannot split a snapshot, then decrypt local v1 bodies on the export executor.
+    private struct ExportSnapshot {
+        let archive: Archive
+        let bodies: [MessageTextSnapshot]
+        let encryption: EncryptionService
+    }
+
     func export(user: User, password: String) throws -> Data {
         try Self.seal(snapshot(user: user, password: password), password: password)
     }
@@ -116,35 +124,56 @@ struct BackupManager {
         return url
     }
 
-    private nonisolated static func encryptSnapshot(_ archive: Archive, password: String) async throws -> Data {
+    private nonisolated static func encryptSnapshot(_ archive: ExportSnapshot, password: String) async throws -> Data {
         try Task.checkCancellation()
         return try seal(archive, password: password)
     }
 
-    private func snapshot(user: User, password: String) throws -> Archive {
+    private func snapshot(user: User, password: String) throws -> ExportSnapshot {
         guard password.count >= 8 else { throw BackupError.invalidPassword }
         let metadata = PrivateMetadataStore(context: context, encryption: encryption)
         let messageStore = MessageStore(context: context, encryption: encryption, sessions: sessions)
-        let friends = try context.fetch(FetchDescriptor<Friend>()).filter { $0.ownerID == user.id }
+        let owner = user.id
+        guard try context.fetchCount(FetchDescriptor<RemoteSyncCheckpoint>(predicate: #Predicate {
+            $0.ownerID == owner && $0.cursor > 0
+        })) == 0,
+        try context.fetchCount(FetchDescriptor<OutgoingMessageQueueItem>(predicate: #Predicate { $0.ownerID == owner })) == 0,
+        try context.fetchCount(FetchDescriptor<V4PendingEvent>(predicate: #Predicate { $0.ownerID == owner })) == 0,
+        try !hasRetainedV4History(ownerID: owner) else { throw BackupError.onlineHistoryCannotExport }
+        let friends = try context.fetch(FetchDescriptor<Friend>(predicate: #Predicate { $0.ownerID == owner }))
         let friendIDs = Set(friends.map(\.id))
-        let conversations = try context.fetch(FetchDescriptor<Conversation>()).filter { $0.ownerID == user.id && friendIDs.contains($0.friendID) }
-        let conversationIDs = Set(conversations.map(\.id))
-        let history = try context.fetch(FetchDescriptor<Message>()).filter { conversationIDs.contains($0.conversationID) }
-        let hasSyncProgress = try context.fetch(FetchDescriptor<RemoteSyncCheckpoint>()).contains {
-            $0.ownerID == user.id && $0.cursor > 0
+        let conversations = try context.fetch(FetchDescriptor<Conversation>(predicate: #Predicate { $0.ownerID == owner }))
+        guard conversations.allSatisfy({ friendIDs.contains($0.friendID) }) else { throw BackupError.incompleteData }
+        let conversationIDs = conversations.map(\.id)
+        let history = try context.fetch(FetchDescriptor<Message>(predicate: #Predicate {
+            conversationIDs.contains($0.conversationID)
+        }), batchSize: 128)
+        var records: [MessageRecord] = []
+        var bodies: [MessageTextSnapshot] = []
+        var messageIDs = Set<UUID>()
+        var remaining = Self.maximumBytes / 4 * 3
+        for m in history {
+            try Task.checkCancellation()
+            // Include deleted/expired records in the online history gate.
+            guard ![3, 4].contains(m.transportEncryptionVersion ?? 0) else { throw BackupError.onlineHistoryCannotExport }
+            guard !m.hasExpired, !m.deleted || m.deletedForEveryone else { continue }
+            if !m.deleted {
+                // A lower bound before JSON encoding: remove v1 envelope overhead.
+                remaining -= max(0, (m.ciphertext?.count ?? 0) - 29)
+                guard remaining >= 0 else { throw BackupError.tooLarge }
+                messageIDs.insert(m.id)
+            }
+            bodies.append(m.deleted ? .resolved("") : try messageStore.textSnapshot(for: m))
+            records.append(MessageRecord(id: m.id, conversationID: m.conversationID, type: m.type, text: "",
+                senderID: m.senderID, timestamp: m.timestamp, deleted: m.deleted, deletedForEveryone: m.deletedForEveryone,
+                isMine: m.isMine, replyToID: m.replyToID, editedAt: m.editedAt, readAt: m.readAt, status: m.status,
+                deliveredAt: m.deliveredAt, expiresAt: m.expiresAt, isFavorite: !m.deleted && m.isFavorite == true,
+                forwardedFrom: m.deleted ? nil : m.forwardedFrom, deletedAt: m.deletedAt, deviceID: m.deviceID,
+                lastEventID: m.lastEventID, transportEncryptionVersion: m.transportEncryptionVersion,
+                remoteRevision: m.remoteRevision))
         }
-        let hasOutgoing = try context.fetch(FetchDescriptor<OutgoingMessageQueueItem>()).contains { $0.ownerID == user.id }
-        let hasV4Events = try context.fetch(FetchDescriptor<V4PendingEvent>()).contains { $0.ownerID == user.id }
-        let hasV4History = try hasRetainedV4History(ownerID: user.id)
-        guard !history.contains(where: { [3, 4].contains($0.transportEncryptionVersion ?? 0) }),
-              !hasSyncProgress, !hasOutgoing, !hasV4Events, !hasV4History else {
-            throw BackupError.onlineHistoryCannotExport
-        }
-        // Check the whole history for online data before excluding private content.
-        let messages = history.filter { !$0.hasExpired && (!$0.deleted || $0.deletedForEveryone) }
-        let messageIDs = Set(messages.filter { !$0.deleted }.map(\.id))
-        let attachments = try context.fetch(FetchDescriptor<Attachment>()).filter { messageIDs.contains($0.messageID) }
-        let reactions = try context.fetch(FetchDescriptor<Reaction>()).filter { messageIDs.contains($0.messageID) }
+        let attachments = try context.fetch(FetchDescriptor<Attachment>(), batchSize: 128).filter { messageIDs.contains($0.messageID) }
+        let reactions = try context.fetch(FetchDescriptor<Reaction>(), batchSize: 128).filter { messageIDs.contains($0.messageID) }
         let userProfile = try metadata.profile(for: user)
         var preferences = try metadata.preferences(for: user)
         preferences.faceIDEnabled = false
@@ -163,27 +192,30 @@ struct BackupManager {
                                                                                          draft: try messageStore.draft(in: $0), requiresUnlock: $0.requiresUnlock ?? false,
                                                                                          isPinned: $0.isPinned ?? false, unreadCount: $0.unreadCount ?? 0,
                                                                                          remoteID: nil, requiresPrivacyShield: $0.requiresPrivacyShield) },
-                              messages: try messages.map { MessageRecord(id: $0.id, conversationID: $0.conversationID,
-                                                                          type: $0.type, text: $0.deleted ? "" : try messageStore.displayContent(for: $0),
-                                                                          senderID: $0.senderID, timestamp: $0.timestamp, deleted: $0.deleted,
-                                                                          deletedForEveryone: $0.deletedForEveryone, isMine: $0.isMine,
-                                                                          replyToID: $0.replyToID, editedAt: $0.editedAt, readAt: $0.readAt,
-                                                                          status: $0.status, deliveredAt: $0.deliveredAt, expiresAt: $0.expiresAt,
-                                                                          isFavorite: !$0.deleted && $0.isFavorite == true, forwardedFrom: $0.deleted ? nil : $0.forwardedFrom,
-                                                                          deletedAt: $0.deletedAt, deviceID: $0.deviceID, lastEventID: $0.lastEventID,
-                                                                          transportEncryptionVersion: $0.transportEncryptionVersion,
-                                                                          remoteRevision: $0.remoteRevision) },
+                              messages: records,
                               attachments: try attachments.map { AttachmentRecord(id: $0.id, messageID: $0.messageID, type: $0.type,
                                                                                    metadata: try metadata.attachmentMetadata(for: $0)) },
                               reactions: reactions.map { ReactionRecord(id: $0.id, messageID: $0.messageID, emoji: $0.emoji, reactorID: $0.reactorID) })
-        return archive
+        return ExportSnapshot(archive: archive, bodies: bodies, encryption: encryption)
     }
 
-    private nonisolated static func seal(_ archive: Archive, password: String) throws -> Data {
+    private nonisolated static func seal(_ snapshot: ExportSnapshot, password: String) throws -> Data {
+        var archive = snapshot.archive
+        for index in archive.messages.indices {
+            try Task.checkCancellation()
+            archive.messages[index].text = try snapshot.bodies[index].text(using: snapshot.encryption)
+        }
+        let plaintext = try JSONEncoder().encode(archive)
+        // AES-GCM combined data adds a 12-byte nonce and 16-byte tag; JSON
+        // encodes that data as base64. Reject before allocating both copies.
+        let emptyEnvelope = try JSONEncoder().encode(Envelope(format: "luma-backup-v1", rounds: 310_000,
+                                                               salt: Data(count: 16), ciphertext: Data()))
+        let encodedCiphertextBytes = ((plaintext.count + 28 + 2) / 3) * 4
+        guard emptyEnvelope.count + encodedCiphertextBytes <= maximumBytes else { throw BackupError.tooLarge }
         let salt = try randomSalt()
         let rounds: UInt32 = 310_000
         let key = try Self.backupKey(password: password, salt: salt, rounds: rounds)
-        let sealed = try AES.GCM.seal(JSONEncoder().encode(archive), using: key, authenticating: Data("luma-backup-v1".utf8))
+        let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: Data("luma-backup-v1".utf8))
         guard let combined = sealed.combined else { throw BackupError.invalidFile }
         let data = try JSONEncoder().encode(Envelope(format: "luma-backup-v1", rounds: rounds, salt: salt, ciphertext: combined))
         guard data.count <= Self.maximumBytes else { throw BackupError.tooLarge }
@@ -253,8 +285,21 @@ struct BackupManager {
     }
 
     /// Re-authenticate on confirmation, then check current device state before any replacement.
+    func restore(_ file: Data, password: String, into user: User, security: SecurityManager) async throws {
+        let generation = security.authorizationGeneration
+        let archive = try await Self.decodeForRestore(file, password: password, userID: user.userID)
+        try Task.checkCancellation()
+        guard generation == security.authorizationGeneration, try security.currentUserID() == user.userID else {
+            throw MessageStoreError.locked
+        }
+        try applyRestore(archive, into: user)
+    }
+
     func restore(_ file: Data, password: String, into user: User) throws {
-        let archive = try Self.decode(file, password: password, userID: user.userID)
+        try applyRestore(Self.decode(file, password: password, userID: user.userID), into: user)
+    }
+
+    private func applyRestore(_ archive: Archive, into user: User) throws {
         try Self.resumeRestoreCleanup(for: user, context: context, encryption: encryption,
                                       keychain: sessions?.keychain ?? KeychainManager())
         // The archive contains no server cursor or consumed one-time private keys.
@@ -431,6 +476,11 @@ struct BackupManager {
         do { try Self.finishRestoreCleanup(marker, user: user, context: context, encryption: encryption,
                                            keychain: sessions?.keychain ?? KeychainManager()) }
         catch { marker.state = RecoveryState.failed.rawValue; try? context.save(); throw BackupError.cleanupRequired }
+    }
+
+    private nonisolated static func decodeForRestore(_ file: Data, password: String, userID: String) async throws -> Archive {
+        try Task.checkCancellation()
+        return try decode(file, password: password, userID: userID)
     }
 
     private func hasRetainedV4History(ownerID: UUID) throws -> Bool {

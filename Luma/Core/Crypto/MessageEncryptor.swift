@@ -18,7 +18,7 @@ struct MessageEncryptor {
 
     func encrypt(_ plaintext: Data, for message: Message, session: SessionKey? = nil) throws -> EncryptedData {
         switch EncryptionVersion(rawValue: message.encryptionVersion ?? 1) {
-        case .localAESGCM: return try local.encrypt(plaintext, authenticatedData: binding(for: message))
+        case .localAESGCM: return try local.encrypt(plaintext, authenticatedData: Self.binding(for: message))
         case .sessionAESGCM:
             guard let session, let sessions else { throw SessionError.missing }
             let key: SymmetricKey
@@ -30,7 +30,7 @@ struct MessageEncryptor {
                 key = try sessions.key(for: session, version: message.sessionKeyVersion)
             }
             return try EncryptionService(key: key)
-                .encrypt(plaintext, authenticatedData: binding(for: message))
+                .encrypt(plaintext, authenticatedData: Self.binding(for: message))
         case .deviceEnvelope:
             // v3 is a wire format. RemoteMessageRepository re-encrypts received data as v1 at rest.
             throw MessageStoreError.unsupportedEncryptionVersion
@@ -40,7 +40,7 @@ struct MessageEncryptor {
 
     func decrypt(_ encrypted: EncryptedData, for message: Message, session: SessionKey? = nil) throws -> Data {
         switch EncryptionVersion(rawValue: message.encryptionVersion ?? 1) {
-        case .localAESGCM: return try local.decrypt(encrypted, authenticatedData: binding(for: message))
+        case .localAESGCM: return try local.decrypt(encrypted, authenticatedData: Self.binding(for: message))
         case .sessionAESGCM:
             guard let session, let sessions else { throw SessionError.missing }
             let key: SymmetricKey
@@ -52,14 +52,14 @@ struct MessageEncryptor {
                 key = try sessions.key(for: session, version: message.sessionKeyVersion)
             }
             return try EncryptionService(key: key)
-                .decrypt(encrypted, authenticatedData: binding(for: message))
+                .decrypt(encrypted, authenticatedData: Self.binding(for: message))
         case .deviceEnvelope:
             throw MessageStoreError.unsupportedEncryptionVersion
         case nil: throw MessageStoreError.unsupportedEncryptionVersion
         }
     }
 
-    private func binding(for message: Message) -> Data {
+    static func binding(for message: Message) -> Data {
         let label = message.encryptionVersion == EncryptionVersion.sessionAESGCM.rawValue ? "luma-message-v2" : "luma-message-v1"
         let suffix = message.messageKeyIndex.map { "|\(message.sessionKeyVersion ?? 1)|\($0)" } ?? ""
         return Data("\(label)|\(message.id.uuidString)|\(message.conversationID.uuidString)\(suffix)".utf8)

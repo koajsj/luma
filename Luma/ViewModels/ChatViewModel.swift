@@ -20,6 +20,34 @@ struct ChatViewModel {
         return try context.fetch(fetch).first
     }
 
+    func latestMessages(in chatIDs: Set<UUID>) throws -> [UUID: Message] {
+        if chatIDs.count == 1, let id = chatIDs.first {
+            guard let latest = try latestMessage(in: id) else { return [:] }
+            return [id: latest]
+        }
+        var result: [UUID: Message] = [:]
+        let ids = Array(chatIDs)
+        let now = Date.now
+        // Limit both predicate size and the amount of history scanned. Sparse
+        // conversations fall back to the existing one-row lookup.
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let batch = Array(ids[start..<min(start + 200, ids.count)])
+            var fetch = FetchDescriptor<Message>(predicate: #Predicate {
+                batch.contains($0.conversationID) && !$0.deletedLocally && ($0.expiresAt ?? now) >= now
+            }, sortBy: [SortDescriptor(\.timestamp, order: .reverse), SortDescriptor(\.id, order: .reverse)])
+            fetch.fetchLimit = 256
+            let page = try context.fetch(fetch)
+            for message in page where result[message.conversationID] == nil {
+                result[message.conversationID] = message
+            }
+            guard page.count == fetch.fetchLimit else { continue }
+            for id in batch where result[id] == nil {
+                result[id] = try latestMessage(in: id)
+            }
+        }
+        return result
+    }
+
     func history(in chatID: UUID) throws -> [Message] {
         try context.fetch(FetchDescriptor<Message>(predicate: #Predicate { $0.conversationID == chatID }))
     }
@@ -69,9 +97,10 @@ struct ChatViewModel {
     }
 
     func sendOnlineAttachment(_ data: Data, name: String, type: MessageType,
-                              user: User, friend: Friend, conversation: Conversation) throws {
-        try remoteRepository(for: user).enqueueAttachment(data, name: name, type: type,
-                                                             to: friend, in: conversation)
+                              user: User, friend: Friend, conversation: Conversation,
+                              checkAccess: () throws -> Void) async throws {
+        try await remoteRepository(for: user).enqueueAttachment(data, name: name, type: type,
+            to: friend, in: conversation, checkAccess: checkAccess)
     }
 
     func downloadOnlineAttachment(_ message: Message, user: User) async throws -> (Data, String, MessageType) {
@@ -139,13 +168,6 @@ struct ChatViewModel {
 
     func delete(_ message: Message, forEveryone: Bool) throws {
         _ = try repository.delete(message, forEveryone: forEveryone)
-        if message.type != .text,
-           let attachment = try context.fetch(FetchDescriptor<Attachment>()).first(where: { $0.messageID == message.id }),
-           let conversation = try context.fetch(FetchDescriptor<Conversation>()).first(where: { $0.id == message.conversationID }) {
-            try security.deleteLocalAttachment(attachment.id, ownerID: conversation.ownerID)
-            context.delete(attachment)
-            try context.save()
-        }
     }
 
     func setFavorite(_ value: Bool, for message: Message) throws {

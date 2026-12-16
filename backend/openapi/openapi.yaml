@@ -45,6 +45,15 @@ components:
         ciphertext: {type: string, contentEncoding: base64url, description: 客户端已认证密文信封}
         keyVersion: {type: integer, minimum: 1}
         messageKeyIndex: {type: integer, minimum: 0}
+    SendMessageRequest:
+      type: object
+      required: [messageID, conversationID, encryptionVersion, recipientEnvelopes]
+      properties:
+        messageID: {type: string, format: uuid}
+        conversationID: {type: string, format: uuid}
+        encryptionVersion: {type: integer, const: 4, description: 仅允许当前 v4 在线写入，历史 v1/v2/v3 仍由客户端读取}
+        recipientEnvelopes: {type: array, items: {$ref: '#/components/schemas/Envelope'}}
+        attachmentIDs: {type: array, items: {type: string, format: uuid}}
     SyncEvent:
       type: object
       properties:
@@ -212,23 +221,56 @@ paths:
     post:
       tags: [Message]
       summary: 事务保存密文信封和同步事件
+      description: |
+        同一发送设备使用原消息 ID、幂等键和相同请求重放时返回原存储确认，不重新关联文件。
+        新关联仅接受本账号未关联且已验证的对象。invalid_attachment 表示不能关联，不能据此推断对象可恢复。
+        object_missing 或 ciphertext_mismatch 允许持有原密文的客户端在原票据仍有效时尝试同 ID 补传。
       parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string}}]
       requestBody:
         required: true
         content:
           application/json:
+            schema: {$ref: '#/components/schemas/SendMessageRequest'}
+      responses: {'201': {description: 已存储}, '200': {description: 幂等重放}, '400': {$ref: '#/components/responses/Error'}, '409': {$ref: '#/components/responses/Error'}, '503': {$ref: '#/components/responses/Error'}}
+  /messages/acceptance:
+    post:
+      tags: [Message]
+      summary: 只读核对原始 v4 附件消息提交
+      description: |
+        活跃的原发送设备携带原幂等键和完整原密文请求。服务端使用发送接口现有的规范化和摘要规则比对已提交记录。
+        已逻辑删除的消息记录仍可确认。查询不创建消息、关联或修复附件、开放下载或生成同步事件。
+        未命中、摘要不符或提交记录已不存在均返回同一 404。旧服务端也可能返回 404。
+        404、失败或结果不明确时，客户端保留原请求并暂停冲突发送，不回退到写入接口。
+      parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string, minLength: 8, maxLength: 128}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
             schema:
-              type: object
-              required: [messageID, conversationID, encryptionVersion, recipientEnvelopes]
-              properties:
-                messageID: {type: string, format: uuid}
-                conversationID: {type: string, format: uuid}
-                encryptionVersion: {type: integer, const: 4, description: 仅允许当前 v4 在线写入；历史 v1/v2/v3 仍由客户端读取}
-                recipientEnvelopes: {type: array, items: {$ref: '#/components/schemas/Envelope'}}
-                attachmentIDs: {type: array, items: {type: string, format: uuid}}
-      responses: {'201': {description: 已存储}, '200': {description: 幂等重放}, '409': {$ref: '#/components/responses/Error'}}
+              allOf:
+                - {$ref: '#/components/schemas/SendMessageRequest'}
+                - type: object
+                  required: [attachmentIDs]
+                  properties:
+                    attachmentIDs: {type: array, minItems: 1, maxItems: 32}
+      responses:
+        '200':
+          description: 只确认原提交已经存储，不证明对端已收到、解密或阅读
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messageID, status]
+                properties:
+                  messageID: {type: string, format: uuid}
+                  status: {type: string, const: already_stored}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /messages/delivered:
-    post: {tags: [Message], summary: v4 传输送达提示；不代表端侧认证的已读, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [messageID], properties: {messageID: {type: string}}}}}}, responses: {'204': {description: 已处理}}}
+    post: {tags: [Message], summary: 仅异账号的原信封接收设备可确认，送达提示只发给原发送设备，不证明已读, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [messageID], properties: {messageID: {type: string}}}}}}, responses: {'204': {description: 已处理}}}
   /messages/v4/events:
     post:
       tags: [Message]
@@ -258,11 +300,11 @@ paths:
   /sync/ack:
     post: {tags: [Sync], summary: 确认最高连续已落盘序号, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [cursor], properties: {cursor: {type: integer, minimum: 0}}}}}}, responses: {'204': {description: 已确认}}}
   /files/upload/init:
-    post: {tags: [File], summary: 声明密文字节大小和 SHA-256, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ciphertextSize, ciphertextHash], properties: {ciphertextSize: {type: integer, minimum: 1, maximum: 20971548}, ciphertextHash: {type: string, contentEncoding: base64url}}}}}}, responses: {'201': {description: 附件 ID 与 uploadPath}}}
+    post: {tags: [File], summary: 声明密文字节大小和 SHA-256, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ciphertextSize, ciphertextHash], properties: {ciphertextSize: {type: integer, minimum: 1, maximum: 20971548}, ciphertextHash: {type: string, contentEncoding: base64url}}}}}}, responses: {'201': {description: 附件 ID 与 uploadPath}, '429': {description: 账号未关联附件票据已达上限}, '503': {description: 传输繁忙或存储暂不可用}}}
   /files/{id}/upload:
-    put: {tags: [File], summary: 上传密文字节, parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/octet-stream: {schema: {type: string, format: binary}}}}, responses: {'204': {description: 已上传}}}
+    put: {tags: [File], summary: 仅向本人未关联的原票据上传匹配长度与摘要的密文, parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}], requestBody: {required: true, content: {application/octet-stream: {schema: {type: string, format: binary}}}}, responses: {'204': {description: 密文已发布或原对象验证通过}, '404': {description: 票据不存在或过期}, '409': {description: 传输中票据失效}, '503': {description: 暂不可用或提交结果不确定，保留原票据}}}
   /files/upload/complete:
-    post: {tags: [File], summary: 核对密文大小与哈希, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [attachmentID], properties: {attachmentID: {type: string, format: uuid}}}}}}, responses: {'204': {description: 已完成}}}
+    post: {tags: [File], summary: 核对密文大小与哈希, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [attachmentID], properties: {attachmentID: {type: string, format: uuid}}}}}}, responses: {'204': {description: 密文长度与 SHA-256 验证通过}, '404': {description: 找不到可用票据}, '503': {description: 对象缺失、摘要不匹配或存储暂不可用}}}
   /files/{id}/download:
     get: {tags: [File], summary: 获取受控下载路径, parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}], responses: {'200': {description: downloadPath}}}
   /files/{id}/content:

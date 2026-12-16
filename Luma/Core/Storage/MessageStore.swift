@@ -130,7 +130,6 @@ struct MessageStore {
         let attachments = try context.fetch(FetchDescriptor<Attachment>(predicate: #Predicate { $0.messageID == messageID }))
         let sourceIDs = Set(attachments.map(\.id)).union([message.id])
         for attachment in attachments {
-            try FileTransferService(ownerID: owner.id, encryption: encryption).delete(attachmentID: attachment.id)
             context.delete(attachment)
         }
         for reaction in try context.fetch(FetchDescriptor<Reaction>(predicate: #Predicate { $0.messageID == messageID })) {
@@ -206,6 +205,16 @@ struct MessageStore {
         context.insert(message)
         try context.save()
         return message
+    }
+
+    // Capture only value types for background search and export. Historical v2
+    // sessions require the actor-isolated session/keychain lookup.
+    func textSnapshot(for message: Message) throws -> MessageTextSnapshot {
+        guard (message.encryptionVersion ?? 1) == EncryptionVersion.localAESGCM.rawValue else {
+            return .resolved(try displayContent(for: message))
+        }
+        guard let bytes = message.ciphertext else { throw MessageStoreError.missingCiphertext }
+        return .encrypted(EncryptedData(bytes: bytes), MessageEncryptor.binding(for: message))
     }
 
     func displayContent(for message: Message) throws -> String {
@@ -349,6 +358,7 @@ struct MessageStore {
             context.rollback()
             throw error
         }
+        try FileTransferService(ownerID: conversation.ownerID, encryption: encryption).removeOrphans(in: context)
     }
 
     private func removeExpired(_ expired: [Message], in conversation: Conversation, at date: Date) throws {
@@ -357,9 +367,7 @@ struct MessageStore {
         if !ids.isEmpty {
             let attachments = try context.fetch(FetchDescriptor<Attachment>()).filter { ids.contains($0.messageID) }
             let sourceIDs = ids.union(attachments.map(\.id))
-            let files = FileTransferService(ownerID: conversation.ownerID, encryption: encryption)
             for item in attachments {
-                try files.delete(attachmentID: item.id)
                 context.delete(item)
             }
             for item in try context.fetch(FetchDescriptor<Reaction>()) where ids.contains(item.messageID) {
@@ -424,7 +432,8 @@ struct MessageStore {
 
     private func session(for message: Message) throws -> SessionKey? {
         guard message.encryptionVersion == EncryptionVersion.sessionAESGCM.rawValue else { return nil }
-        guard let conversation = try context.fetch(FetchDescriptor<Conversation>()).first(where: { $0.id == message.conversationID }),
+        let chatID = message.conversationID
+        guard let conversation = try context.fetch(FetchDescriptor<Conversation>(predicate: #Predicate { $0.id == chatID })).first,
               let session = try sessions.session(ownerID: conversation.ownerID, friendID: conversation.friendID) else {
             throw SessionError.missing
         }
@@ -433,5 +442,20 @@ struct MessageStore {
 
     private static func draftBinding(for conversation: Conversation) -> Data {
         Data("luma-draft-v1|\(conversation.id.uuidString)".utf8)
+    }
+}
+
+enum MessageTextSnapshot {
+    case encrypted(EncryptedData, Data)
+    case resolved(String)
+
+    func text(using encryption: EncryptionService) throws -> String {
+        switch self {
+        case .resolved(let value): return value
+        case .encrypted(let bytes, let binding):
+            let data = try encryption.decrypt(bytes, authenticatedData: binding)
+            guard let value = String(data: data, encoding: .utf8) else { throw EncryptionError.invalidText }
+            return value
+        }
     }
 }

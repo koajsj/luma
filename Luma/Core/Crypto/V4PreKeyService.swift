@@ -95,6 +95,8 @@ struct V4PreKeyService {
     }
 
     private func publishCurrentKeys() async throws {
+        // The shared publishing task can start after the creating client was revoked.
+        try client.requireCurrentSession()
         let metadata = try context.fetch(FetchDescriptor<V4DeviceMetadata>()).first {
             $0.ownerID == user.id && $0.backendDeviceID == registration.backendDeviceID
         }
@@ -204,10 +206,11 @@ struct V4PreKeyService {
     }
 
     func bundles(for remoteUserID: UUID, expectedAccountFingerprint: String,
-                 claim: Bool) async throws -> [V4PreKeyBundle] {
+                 claim: Bool, beforeTransmission: (@MainActor () throws -> Void)? = nil) async throws -> [V4PreKeyBundle] {
         let suffix = claim ? "" : "?claim=false"
         let wire: [V4RemoteBundle] = try await client.json([V4RemoteBundle].self,
-            path: "/users/\(remoteUserID.uuidString.lowercased())/v4-prekey-bundle\(suffix)")
+            path: "/users/\(remoteUserID.uuidString.lowercased())/v4-prekey-bundle\(suffix)",
+            beforeTransmission: beforeTransmission)
         guard !wire.isEmpty, wire.count <= 32, Set(wire.map(\.deviceID)).count == wire.count else {
             throw V4ProtocolError.invalidPreKey
         }

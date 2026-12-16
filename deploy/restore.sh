@@ -302,6 +302,9 @@ if [[ ${LUMA_ROLLBACK_SNAPSHOT:-0} == 1 ]]; then
 fi
 mv "$state_tmp" "$state"
 state_tmp=''
+# Persist the journal and its parent directory before changing services,
+# configuration, code or data; recovery depends on this record after reboot.
+sync -f "$state"
 if (( ! services_stopped )); then
     services_stopped=1
     compose stop backend caddy

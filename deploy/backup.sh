@@ -49,7 +49,9 @@ if [[ ${1:-} == migrate ]]; then
         backup_validate_manifest "$target" || die '转换后的加密备份校验失败。'
     fi
     chmod 600 "$target"/*
+    sync -f "$target"
     mv "$target" "$complete"
+    sync -f "$(dirname "$complete")"
     printf '加密副本已生成：%s；原旧备份保持不变，请在独立设备核对后另行安全处置。\n' "$complete"
     exit 0
 fi
@@ -96,7 +98,9 @@ if (( verify_new_backup )); then
         python3 "$APP_DIR/deploy/backup-format.py" verify-storage >/dev/null || die '密文目录备份验证失败。'
 fi
 chmod 600 "$target"/*
+sync -f "$target"
 mv "$target" "$complete"
+sync -f "$BACKUP_DIR"
 if (( maintenance )); then
     printf '%s\n' "$complete" >&3
     # The caller now owns the maintenance window. Do not admit intervening writes.

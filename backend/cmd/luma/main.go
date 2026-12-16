@@ -106,7 +106,7 @@ func main() {
 	syncSvc := sync.Service{DB: db}
 	hub := ws.New(db, cache)
 	deviceSvc.Notify = hub
-	messageSvc := message.Service{DB: db, Notify: hub}
+	messageSvc := message.Service{DB: db, Notify: hub, Files: files}
 	presenceSvc := presence.Service{DB: db, Redis: cache, Notify: hub}
 	mux := http.NewServeMux()
 	public := func(pattern string, h http.HandlerFunc, max int) {
@@ -141,6 +141,7 @@ func main() {
 	private("POST /v1/conversations", convSvc.Create, 30)
 	private("GET /v1/conversations", convSvc.List, 60)
 	private("POST /v1/messages", messageSvc.Send, 60)
+	private("POST /v1/messages/acceptance", messageSvc.Acceptance, 30)
 	private("POST /v1/messages/delivered", messageSvc.Delivered, 60)
 	private("POST /v1/messages/v4/events", messageSvc.V4Event, 60)
 	private("POST /v1/sessions/controls", messageSvc.SessionControl, 120)

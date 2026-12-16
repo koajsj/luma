@@ -59,7 +59,7 @@ func (s Service) Events(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 	did := middleware.Current(r).DeviceID
-	rows, e := s.DB.Query(r.Context(), "SELECT event_id,device_seq,type,payload_ciphertext,routing,created_at FROM sync_events WHERE target_device_id=$1 AND device_seq>$2 ORDER BY device_seq LIMIT $3", did, cursor, limit)
+	rows, e := s.DB.Query(r.Context(), "SELECT event_id,device_seq,type,payload_ciphertext,routing,created_at FROM sync_events WHERE target_device_id=$1 AND EXISTS (SELECT 1 FROM devices WHERE id=$1 AND revoked_at IS NULL) AND device_seq>$2 ORDER BY device_seq LIMIT $3", did, cursor, limit)
 	if e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
@@ -98,7 +98,7 @@ func (s Service) Ack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	did := middleware.Current(r).DeviceID
-	tag, e := s.DB.Exec(r.Context(), "INSERT INTO sync_cursors(device_id,acked_seq) SELECT id,$2 FROM devices WHERE id=$1 AND next_seq >= $2 ON CONFLICT(device_id) DO UPDATE SET acked_seq=GREATEST(sync_cursors.acked_seq,EXCLUDED.acked_seq),updated_at=now()", did, in.Cursor)
+	tag, e := s.DB.Exec(r.Context(), "INSERT INTO sync_cursors(device_id,acked_seq) SELECT id,$2 FROM devices WHERE id=$1 AND revoked_at IS NULL AND next_seq >= $2 ON CONFLICT(device_id) DO UPDATE SET acked_seq=GREATEST(sync_cursors.acked_seq,EXCLUDED.acked_seq),updated_at=now()", did, in.Cursor)
 	if e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return

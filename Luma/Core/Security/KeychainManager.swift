@@ -12,8 +12,8 @@ enum KeychainError: LocalizedError {
     }
 }
 
-struct KeychainManager {
-    private let service: String
+struct KeychainManager: Hashable {
+    let service: String
 
     init(service: String = "app.luma.local") { self.service = service }
 

@@ -9,11 +9,18 @@ Luma 是基于 SwiftUI、SwiftData 和 Apple 原生安全框架的一对一隐�
 - 使用 Xcode 26 打开 `Luma.xcodeproj`，选择 iOS 17 或更新版本。首次启动显示隐私介绍，完成后进入本地注册与 PIN 设置。
 - 未登记在线服务时，消息保存在本机。进入设置 → 隐私与安全 → 安全中心 → 安全与隐私报告 → 技术详情 → 开发服务器连接，按 [本地联调指南](backend/LOCAL_DEVELOPMENT.md)启动 PostgreSQL、Redis 和后端；开发地址可由 `LUMA_DEV_API_URL` 注入，或在应用中输入受信任的 HTTPS 地址。
 - 在线登录后，App 在前台解锁时根据 WebSocket 提示同步，定时补拉并重试待发消息。聊天菜单可切换新消息的发送方式，切回本地不会注销设备或清空队列。网络错误不会自动把在线消息转成本地消息。
-- 新在线附件原文件上限为 20 MiB。加密便携备份上限为 100 MB。附件和备份仍需在设备内存中处理，建议在更换设备前核实备份范围和恢复条件。
+- 在线附件原文件上限为 20 MiB。仍允许发送时，客户端使用原请求重试，补传需要原票据和本机原密文。服务端会清理长期未关联消息的上传，详见[附件限制和恢复边界](backend/README.md#数据与事件)。
+- 便携备份上限为 100 MB，导出前会检查在线历史与同步进度。它不包含完整在线会话、私钥或附件原文件，不能作为换机后恢复全部聊天的保证。附件加密和备份封装仍有整包内存开销。
 - 后端代码、环境变量及启动方式见 [backend/README.md](backend/README.md)，实际 API 以 [OpenAPI](backend/openapi/openapi.yaml) 为准。
 - [VPS 部署指南](deploy/README_DEPLOY.md)提供 Docker Compose 配置；当前仓库不代表已有生产部署或 HTTPS 域名已完成验收。
 
-默认部署将数据库迁移和授权与 API 运行账号分离；API 使用受限的 `luma_api` 角色。部署脚本提供加密备份、恢复和回滚，并支持本地或独立保管备份私钥。离线保管可减少服务器失陷时的密钥暴露，但维护和恢复需要提供私钥；选择模式前请阅读[备份密钥说明](deploy/README_DEPLOY.md)。这些部署流程仍需在隔离环境完整验收。
+默认部署将数据库迁移和授权与 API 运行账号分离，API 使用受限的 `luma_api` 角色。部署脚本支持加密备份、恢复和回滚。默认本地密钥模式支持无人值守的更新回滚，备份和解密密钥都位于 VPS。离线模式可将解密密钥独立保管，恢复和需要解密回滚的维护操作须准备离线私钥。切换前应在独立设备验证备份可解密，并保留旧备份及对应密钥。完整容器生命周期仍待隔离环境验收。详见[备份密钥说明](deploy/README_DEPLOY.md)。
+
+## 发送中断与原提交确认
+
+- 已封装的附件消息被隐藏、删除或到期后，客户端用原密文请求和幂等键发起只读确认。服务端仅向活跃的原发送设备确认完全匹配的存储记录。未命中、超时或服务端不支持该接口时，原 Outbox 和发送链限制继续保留，重查不会重新发送消息。
+- 服务端存储确认对应“已发送”。送达提示仅投递给原发送设备，“已读”取决于通过认证的 v4 已读事件及隐私设置。身份变化后的迟到送达提示不能提高消息状态。
+- 已回收的上传对象无法用确认接口恢复。已删除或到期的附件内容仍按本机隐私规则清理。升级时先更新后端，再更新客户端。仍有未决确认时，客户端降级须先核对待发状态。详见[同步协议](Documentation/Protocol/Sync_Protocol.md#发送确认和多设备送达)。
 
 ## 当前能力
 
@@ -37,6 +44,6 @@ Luma 是基于 SwiftUI、SwiftData 和 Apple 原生安全框架的一对一隐�
 
 ## 源码审查与验证
 
-既有[安全治理记录](Documentation/Security/Privacy_Boundary_Governance_2026-10-22.md)汇总源码审查、定向测试和发布前验收结果，并包含两台真实设备的手动验收清单。[v4 恢复验收](Documentation/Security/V4_Recovery_Validation.md)记录恢复路径的实现状态。真实双设备、完整故障注入、Docker/Ubuntu 生命周期及独立密码学审计仍需单独验收；现有结果不构成生产 E2EE 安全认证。
+既有[安全治理记录](Documentation/Security/Privacy_Boundary_Governance_2026-10-22.md)汇总各轮源码审查和验收证据，并包含两台实体设备的手动验收清单。原提交确认、迟到响应与撤销状态的最新改动仅有静态复核证据。[v4 恢复验收](Documentation/Security/V4_Recovery_Validation.md)记录恢复路径的实现状态。真实双设备、完整故障注入、Docker/Ubuntu 生命周期及独立密码学审计仍需单独验收。
 
-后端需要 Go 1.27；在 `backend/` 可按改动范围运行 `go test` 和 `go vet`。数据库/Redis 集成测试需要明确提供隔离的 `LUMA_DEVICE_TEST_DSN`、`LUMA_DATABASE_ROLE_TEST_DSN`、`LUMA_FILE_TEST_DSN`、`LUMA_USERID_INDEX_TEST_DSN`、`LUMA_REDIS_TEST_URL`；缺少配置时会跳过，不能计为通过。不要对生产数据库运行测试。iOS 的 `Luma` Scheme 包含 `LumaTests`，可使用 Xcode 或 `xcodebuild test` 运行相关模拟器测试。
+后端需要 Go 1.27。当前发布前检查以源码、语法、配置和 Git 差异复核为主。治理记录按阶段标明实际执行的验证、适用环境与未验收项。

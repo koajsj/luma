@@ -91,7 +91,12 @@ func (s Service) List(w http.ResponseWriter, r *http.Request) {
 	middleware.JSON(w, 200, out)
 }
 func (s Service) Revoke(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	target, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		middleware.Fail(w, r, 400, "invalid_device_id")
+		return
+	}
+	id := target.String()
 	i := middleware.Current(r)
 	if id == i.DeviceID {
 		middleware.Fail(w, r, 409, "cannot_revoke_current_device")
@@ -106,8 +111,25 @@ func (s Service) Revoke(w http.ResponseWriter, r *http.Request) {
 	if !lockDeviceAuthority(w, r, tx) {
 		return
 	}
+	// Lock the entire affected roster in delivery order. Taking the target
+	// first could deadlock with a sender already updating a lower device ID.
+	rows, e := tx.Query(r.Context(), `SELECT id::text FROM devices
+		WHERE user_id=$1 AND revoked_at IS NULL ORDER BY devices.id FOR NO KEY UPDATE`, i.UserID)
+	if e != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
+	ids, e := pgx.CollectRows(rows, pgx.RowTo[string])
+	if e != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
 	tag, e := tx.Exec(r.Context(), "UPDATE devices SET revoked_at=now() WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL", id, i.UserID)
-	if e != nil || tag.RowsAffected() == 0 {
+	if e != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
+	if tag.RowsAffected() == 0 {
 		middleware.Fail(w, r, 404, "not_found")
 		return
 	}
@@ -128,32 +150,13 @@ func (s Service) Revoke(w http.ResponseWriter, r *http.Request) {
 	// revocation. The active-device bundle excludes this device from new sends.
 	seqs := map[string]int64{}
 	if e == nil {
-		rows, err := tx.Query(r.Context(), "SELECT id FROM devices WHERE user_id=$1 AND revoked_at IS NULL AND id<>$2", i.UserID, id)
-		if err != nil {
-			e = err
-		} else {
-			ids := []string{}
-			for rows.Next() {
-				var other string
-				if err = rows.Scan(&other); err != nil {
-					e = err
-					break
-				}
-				ids = append(ids, other)
+		for _, other := range ids {
+			if other == id {
+				continue
 			}
-			if rows.Err() != nil {
-				e = rows.Err()
-			}
-			rows.Close()
-			if e == nil {
-				for _, other := range ids {
-					var seq int64
-					seq, e = sync.Append(r.Context(), tx, other, "device.revoked", nil, map[string]any{"revokedDeviceID": id})
-					if e != nil {
-						break
-					}
-					seqs[other] = seq
-				}
+			seqs[other], e = sync.Append(r.Context(), tx, other, "device.revoked", nil, map[string]any{"revokedDeviceID": id})
+			if e != nil {
+				break
 			}
 		}
 	}

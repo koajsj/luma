@@ -37,9 +37,11 @@ struct SessionManager {
     }
 
     func session(ownerID: UUID, friendID: UUID) throws -> SessionKey? {
-        try context.fetch(FetchDescriptor<SessionKey>()).first {
+        var query = FetchDescriptor<SessionKey>(predicate: #Predicate {
             $0.ownerID == ownerID && $0.friendID == friendID
-        }
+        })
+        query.fetchLimit = 1
+        return try context.fetch(query).first
     }
 
     /// The caller must supply a trusted peer public key. Local simulation may use another local account.

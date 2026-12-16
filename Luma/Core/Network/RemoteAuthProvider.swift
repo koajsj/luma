@@ -20,12 +20,14 @@ struct RemoteAuthProvider {
     }
 
     func register(user: User, baseURL: URL, nickname: String) async throws -> RemoteRegistration {
+        guard try store.deviceCleanup(for: user.userID) == nil else { throw RemoteError.deviceRevoked }
         guard try store.registration(for: user.userID) == nil else { throw RemoteError.server(409, "device_already_registered") }
         let userID = user.userID, ownerID = user.id
         let generation = try store.authenticationGeneration(for: userID)
         func checkEnrollment() throws {
             try Task.checkCancellation()
-            guard try store.authenticationGeneration(for: userID) == generation,
+            guard try store.deviceCleanup(for: userID) == nil,
+                  try store.authenticationGeneration(for: userID) == generation,
                   try store.registration(for: userID) == nil,
                   try context.fetch(FetchDescriptor<User>(predicate: #Predicate { $0.id == ownerID })).first === user else {
                 throw RemoteError.authenticationExpired
@@ -72,6 +74,7 @@ struct RemoteAuthProvider {
     }
 
     func login(userID: String) async throws {
+        guard try store.deviceCleanup(for: userID) == nil else { throw RemoteError.deviceRevoked }
         let generation = try store.authenticationGeneration(for: userID)
         try await revokePending(userID: userID)
         try Task.checkCancellation()

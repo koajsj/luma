@@ -2,8 +2,13 @@ import Foundation
 import SwiftData
 
 enum FileTransferError: LocalizedError {
-    case missing
-    var errorDescription: String? { "本机加密附件不存在或已被清理" }
+    case missing, cleanupPendingChanges
+    var errorDescription: String? {
+        switch self {
+        case .missing: "本机加密附件不存在或已被清理"
+        case .cleanupPendingChanges: "存在尚未保存的数据，附件清理将在稍后重试"
+        }
+    }
 }
 
 /// Local encrypted object store. The file name is an opaque attachment ID; metadata stays in SwiftData.
@@ -29,32 +34,62 @@ struct FileTransferService: FileProvider {
                                       authenticatedData: associatedData(attachmentID))
     }
 
-    /// Keep the exact already-encrypted upload bytes across retries. This file is
-    /// additionally protected by the local Master Key and iOS file protection.
-    func savePendingUpload(_ ciphertext: EncryptedData, attachmentID: UUID) throws {
+    /// Only immutable values leave MainActor. Check the live model and authorization
+    /// after encryption, immediately before the atomic local publication.
+    func store(_ data: Data, attachmentID: UUID, pending: Bool = false,
+               checkAccess: () throws -> Void, commitReference: () throws -> Void = {}) async throws {
+        let aad = pending ? uploadBinding(attachmentID) : associatedData(attachmentID)
+        let sealed = try await Self.seal(data, encryption: encryption, binding: aad)
+        try Task.checkCancellation()
+        try checkAccess()
         try FileManager.default.createDirectory(at: accountDirectory, withIntermediateDirectories: true,
                                                 attributes: [.protectionKey: FileProtectionType.complete])
-        let sealed = try encryption.encrypt(ciphertext.bytes,
-            authenticatedData: uploadBinding(attachmentID)).bytes
-        try sealed.write(to: uploadURL(for: attachmentID), options: [.atomic, .completeFileProtection])
+        try sealed.write(to: pending ? uploadURL(for: attachmentID) : url(for: attachmentID),
+                         options: [.atomic, .completeFileProtection])
+        // A new reference must reach SwiftData before another MainActor task
+        // can treat the just-published file as an orphan.
+        try commitReference()
     }
 
-    func pendingUpload(attachmentID: UUID) throws -> EncryptedData {
-        let file = uploadURL(for: attachmentID)
-        guard FileManager.default.fileExists(atPath: file.path) else { throw FileTransferError.missing }
-        let bytes = try Data(contentsOf: file)
-        return EncryptedData(bytes: try encryption.decrypt(EncryptedData(bytes: bytes),
-            authenticatedData: uploadBinding(attachmentID)))
+    private nonisolated static func seal(_ data: Data, encryption: EncryptionService, binding: Data) async throws -> Data {
+        try Task.checkCancellation()
+        return try encryption.encrypt(data, authenticatedData: binding).bytes
+    }
+
+    func load(_ id: UUID, pending: Bool = false) async throws -> Data {
+        let file = pending ? uploadURL(for: id) : url(for: id)
+        let aad = pending ? uploadBinding(id) : associatedData(id)
+        let limit = pending ? V4AttachmentCrypto.maxCiphertextSize : V4AttachmentCrypto.maxPlaintextSize
+        return try await Self.open(file, limit: limit, encryption: encryption, binding: aad)
+    }
+
+    func pendingIfPresent(_ id: UUID) async throws -> Data? {
+        do { return try await load(id, pending: true) }
+        catch FileTransferError.missing { return nil }
+    }
+
+    private nonisolated static func open(_ url: URL, limit: Int, encryption: EncryptionService,
+                                         binding: Data) async throws -> Data {
+        // Local v1 wrapper: one format byte, a 12-byte nonce and a 16-byte tag.
+        let bytes: Data
+        do { bytes = try await AttachmentReader.read(url, limit: limit + 29) }
+        catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile, POSIXError.ENOENT {
+            throw FileTransferError.missing
+        }
+        try Task.checkCancellation()
+        return try encryption.decrypt(EncryptedData(bytes: bytes), authenticatedData: binding)
     }
 
     func clearPendingUpload(attachmentID: UUID) throws {
-        let file = uploadURL(for: attachmentID)
-        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        try Self.removeIfPresent(uploadURL(for: attachmentID))
     }
 
     /// Re-read current ownership on every cleanup, including resumed restores.
     func removeOrphans(in context: ModelContext) throws {
-        guard FileManager.default.fileExists(atPath: accountDirectory.path) else { return }
+        // Pending model deletions are not evidence that the durable reference is gone.
+        guard !context.hasChanges else { throw FileTransferError.cleanupPendingChanges }
+        do { _ = try accountDirectory.resourceValues(forKeys: [.isDirectoryKey]) }
+        catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile, POSIXError.ENOENT { return }
         let owner = ownerID
         let conversations = Set(try context.fetch(FetchDescriptor<Conversation>(
             predicate: #Predicate { $0.ownerID == owner })).map(\.id))
@@ -81,22 +116,22 @@ struct FileTransferService: FileProvider {
     }
 
     func removeOrphans(validAttachmentIDs: Set<UUID>, pendingUploadIDs: Set<UUID>) throws {
-        guard FileManager.default.fileExists(atPath: accountDirectory.path) else { return }
-        for file in try FileManager.default.contentsOfDirectory(at: accountDirectory,
-            includingPropertiesForKeys: nil) {
+        let contents: [URL]
+        do { contents = try FileManager.default.contentsOfDirectory(at: accountDirectory, includingPropertiesForKeys: nil) }
+        catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile, POSIXError.ENOENT { return }
+        for file in contents {
             let suffix = file.pathExtension
             guard suffix == "luma" || suffix == "upload",
                   let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { continue }
             if (suffix == "luma" && !validAttachmentIDs.contains(id)) ||
                (suffix == "upload" && !pendingUploadIDs.contains(id)) {
-                try FileManager.default.removeItem(at: file)
+                try Self.removeIfPresent(file)
             }
         }
     }
 
     func delete(attachmentID: UUID) throws {
-        let file = url(for: attachmentID)
-        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        try Self.removeIfPresent(url(for: attachmentID))
         try clearPendingUpload(attachmentID: attachmentID)
     }
 
@@ -107,9 +142,12 @@ struct FileTransferService: FileProvider {
     static func purgeAccount(ownerID: UUID, root: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("LumaAttachments", isDirectory: true)) throws {
         let accountDirectory = root.appendingPathComponent(ownerID.uuidString, isDirectory: true)
-        if FileManager.default.fileExists(atPath: accountDirectory.path) {
-            try FileManager.default.removeItem(at: accountDirectory)
-        }
+        try removeIfPresent(accountDirectory)
+    }
+
+    private static func removeIfPresent(_ url: URL) throws {
+        do { try FileManager.default.removeItem(at: url) }
+        catch CocoaError.fileNoSuchFile, POSIXError.ENOENT { return }
     }
 
     private var accountDirectory: URL { root.appendingPathComponent(ownerID.uuidString, isDirectory: true) }

@@ -3,6 +3,7 @@ package friend
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"luma/backend/internal/middleware"
@@ -11,7 +12,8 @@ import (
 	"strings"
 )
 
-func lockPair(r *http.Request, tx pgx.Tx, a, b string) error {
+// LockPair serializes friendship changes and message routing for the same pair.
+func LockPair(r *http.Request, tx pgx.Tx, a, b string) error {
 	if a > b {
 		a, b = b, a
 	}
@@ -80,7 +82,7 @@ func (s Service) Request(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	// Serialize requests with block and accept for this pair. Otherwise a block
 	// can commit between the check and the request insert.
-	if e = lockPair(r, tx, me, target); e != nil {
+	if e = LockPair(r, tx, me, target); e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
@@ -120,7 +122,7 @@ func (s Service) Decide(w http.ResponseWriter, r *http.Request) {
 		middleware.Fail(w, r, 404, "not_found")
 		return
 	}
-	if e = lockPair(r, tx, a, b); e != nil {
+	if e = LockPair(r, tx, a, b); e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
@@ -157,14 +159,19 @@ func (s Service) Decide(w http.ResponseWriter, r *http.Request) {
 }
 func (s Service) Remove(w http.ResponseWriter, r *http.Request) {
 	me := middleware.Current(r).UserID
-	other := r.PathValue("id")
+	target, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		middleware.Fail(w, r, 400, "invalid_target")
+		return
+	}
+	other := target.String()
 	tx, e := s.DB.Begin(r.Context())
 	if e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if e = lockPair(r, tx, me, other); e != nil {
+	if e = LockPair(r, tx, me, other); e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
@@ -191,13 +198,19 @@ func (s Service) Block(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	me := middleware.Current(r).UserID
+	target, err := uuid.Parse(in.UserID)
+	if err != nil || target.String() == me {
+		middleware.Fail(w, r, 400, "invalid_target")
+		return
+	}
+	in.UserID = target.String()
 	tx, e := s.DB.Begin(r.Context())
 	if e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if e = lockPair(r, tx, me, in.UserID); e != nil {
+	if e = LockPair(r, tx, me, in.UserID); e != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}

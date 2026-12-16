@@ -193,7 +193,7 @@ struct StorageManagementView: View {
                 return
             case .restore(let file):
                 do {
-                    try manager.restore(file, password: backupPassword, into: user)
+                    try await manager.restore(file, password: backupPassword, into: user, security: security)
                 } catch BackupError.cleanupRequired {
                     // Data is already committed. Do not keep using the previous privacy settings.
                     security.lock()

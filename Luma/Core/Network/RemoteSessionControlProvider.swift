@@ -14,9 +14,10 @@ struct RemoteSessionControlProvider {
             let encryptionVersion: Int
             let envelope: String
         }
-        _ = try await client.request("POST", path: "/sessions/controls", body: JSONEncoder().encode(
+        let receipt = try await client.request("POST", path: "/sessions/controls", body: JSONEncoder().encode(
             Request(controlID: item.id, conversationID: item.conversationID,
                 receiverDeviceID: item.receiverDeviceID, encryptionVersion: 4,
                 envelope: item.wire.base64URLEncodedString())), beforeTransmission: beforeTransmission)
+        try StorageReceipt.validate(receipt, id: item.id, field: \.controlID)
     }
 }

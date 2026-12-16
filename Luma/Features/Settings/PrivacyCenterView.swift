@@ -345,6 +345,8 @@ private struct RegisteredDevicesView: View {
     @State private var currentID: UUID?
     @State private var connected = false
     @State private var loading = true
+    @State private var requestID = UUID()
+    @State private var busyDeviceID: UUID?
     @State private var revoking: RemoteDeviceInfo?
     @State private var errorMessage: String?
 
@@ -382,9 +384,12 @@ private struct RegisteredDevicesView: View {
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if device.id != currentID {
+                            if busyDeviceID == device.id {
+                                ProgressView().accessibilityLabel("正在撤销设备")
+                            } else if device.id != currentID {
                                 Button("撤销设备", role: .destructive) { revoking = device }
                                     .buttonStyle(.borderless)
+                                    .disabled(busyDeviceID != nil)
                             }
                         }
                     }
@@ -397,21 +402,41 @@ private struct RegisteredDevicesView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("刷新") { Task { await load() } }
-                    .disabled(loading || !connected)
+                    .disabled(loading || !connected || busyDeviceID != nil)
             }
         }
-        .task { await load() }
+        .task(id: requestID) { await load() }
+        .onReceive(NotificationCenter.default.publisher(for: .remoteLoginChanged)) { note in
+            guard note.object as? String == user.userID else { return }
+            devices = []
+            revoking = nil
+            busyDeviceID = nil
+            requestID = UUID()
+        }
+        .onDisappear {
+            requestID = UUID()
+            busyDeviceID = nil
+            devices = []
+        }
         .confirmationDialog("撤销这台设备？", isPresented: Binding(
             get: { revoking != nil }, set: { if !$0 { revoking = nil } }
         )) {
             Button("撤销设备", role: .destructive) {
                 guard let device = revoking else { return }
                 revoking = nil
+                busyDeviceID = device.id
+                let request = requestID
                 Task {
+                    guard request == requestID else { return }
+                    defer { if request == requestID { busyDeviceID = nil } }
                     do {
                         try await viewModel.revoke(deviceID: device.id)
+                        guard request == requestID else { return }
+                        devices.removeAll { $0.id == device.id }
                         await load()
-                    } catch { errorMessage = LumaError.message(for: error) }
+                    } catch {
+                        if request == requestID { errorMessage = LumaError.message(for: error) }
+                    }
                 }
             }
             Button("取消", role: .cancel) { revoking = nil }
@@ -426,14 +451,21 @@ private struct RegisteredDevicesView: View {
     }
 
     private func load() async {
+        let request = requestID
         loading = true
-        defer { loading = false }
+        defer { if request == requestID { loading = false } }
         do {
             let (registration, hasTokens) = try viewModel.localState()
             currentID = registration?.backendDeviceID
             connected = registration != nil && hasTokens
-            devices = connected ? try await viewModel.devices() : []
-        } catch { errorMessage = LumaError.message(for: error) }
+            let result = connected ? try await viewModel.devices() : []
+            guard request == requestID, !Task.isCancelled else { return }
+            devices = result
+        } catch {
+            guard request == requestID, !Task.isCancelled else { return }
+            devices = []
+            errorMessage = LumaError.message(for: error)
+        }
     }
 }
 

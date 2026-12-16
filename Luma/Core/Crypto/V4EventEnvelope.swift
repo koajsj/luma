@@ -93,6 +93,16 @@ struct V4ReactionLedger: Codable {
     }
 
     var version = 1
+    // Local metadata only. Persist the exact transport targets alongside the
+    // encrypted event ledger before the first POST, even across lost responses.
+    struct DeliveryRoute: Codable, Equatable {
+        let localDevice: UUID
+        let peer: UUID
+        let fingerprint: String
+        let conversation: UUID
+        let recipients: Set<UUID>
+    }
+    var deliveryRoute: DeliveryRoute?
     var winners: [UUID: Stamp] = [:]
     var receipts: [UUID: Data] = [:]
 

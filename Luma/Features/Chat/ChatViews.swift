@@ -27,7 +27,9 @@ struct ChatListView: View {
         guard !ids.isEmpty, security.activeUserID == user.userID else { return }
         let owned = Set(allConversations.map(\.id))
         do {
-            for id in ids.intersection(owned) { latest[id] = try viewModel.latestMessage(in: id) }
+            let requested = ids.intersection(owned)
+            let summaries = try viewModel.latestMessages(in: requested)
+            for id in requested { latest[id] = summaries[id] }
         } catch {
             for id in ids { latest[id] = nil }
             errorMessage = LumaError.message(for: error)
@@ -399,7 +401,7 @@ private struct ChatThread: View {
                           security.authorizationGeneration == generation else {
                         throw V4AttachmentError.invalidDescriptor
                     }
-                    try sendAttachment(image.data, name: "image", type: .image)
+                    try await sendAttachment(image.data, name: "image", type: .image)
                 } catch { if chatActive { featureNote = LumaError.message(for: error) } }
             }
         }
@@ -419,8 +421,8 @@ private struct ChatThread: View {
                     do {
                         let data = try await AttachmentReader.read(url)
                         guard generation == security.authorizationGeneration else { return }
-                        try sendAttachment(data, name: url.lastPathComponent, type: type)
-                    } catch { featureNote = LumaError.message(for: error) }
+                        try await sendAttachment(data, name: url.lastPathComponent, type: type)
+                    } catch { if chatActive { featureNote = LumaError.message(for: error) } }
                 }
             }
         }
@@ -694,7 +696,8 @@ private struct ChatThread: View {
 
     private var timeline: some View {
         let loaded = messages
-        let byID = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
+        let visibleIDs = Set(loaded.map(\.id))
+        let queueStates = Dictionary(outgoingItems.map { ($0.messageID, $0.state) }, uniquingKeysWith: { first, _ in first })
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 9) {
@@ -711,13 +714,17 @@ private struct ChatThread: View {
                             Button("输入消息") { composerFocused = true }
                         }.padding(.top, 48)
                     }
-                    ForEach(loaded) { message in
+                    TimelineMetadata(messages: loaded, chatID: chatID) { quotedByID, reactionsByID in
+                      ForEach(loaded) { message in
                         MessageRow(message: message, viewModel: viewModel,
-                            quotedMessage: message.replyToID.flatMap { byID[$0] },
+                            quotedMessage: message.replyToID.flatMap { quotedByID[$0] },
+                            reactions: reactionsByID[message.id] ?? [],
+                            transmitting: syncScheduler.isSyncing && queueStates[message.id] == "sending",
+                            queueState: queueStates[message.id],
                             showReadReceipts: security.preferences.readReceipts,
                             onReplyTap: {
                                 guard let id = message.replyToID else { return }
-                                if byID[id] != nil {
+                                if visibleIDs.contains(id) {
                                     withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(id, anchor: .center) }
                                 } else { featureNote = "原消息不在当前范围内，请加载更早的消息。" }
                             },
@@ -730,6 +737,7 @@ private struct ChatThread: View {
                             })
                             .contextMenu { messageActions(for: message) }
                             .id(message.id)
+                      }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -891,10 +899,12 @@ private struct ChatThread: View {
         } catch { featureNote = LumaError.message(for: error) }
     }
 
-    private func sendAttachment(_ data: Data, name: String, type: MessageType) throws {
+    private func sendAttachment(_ data: Data, name: String, type: MessageType) async throws {
         guard onlineMode, chatActive, let conversation else { throw V4AttachmentError.invalidDescriptor }
-        try viewModel.sendOnlineAttachment(data, name: name, type: type,
-            user: user, friend: friend, conversation: conversation)
+        try await viewModel.sendOnlineAttachment(data, name: name, type: type,
+            user: user, friend: friend, conversation: conversation) {
+                guard chatActive, onlineMode else { throw CancellationError() }
+            }
         syncScheduler.requestSync()
     }
 
@@ -963,16 +973,38 @@ private struct ChatThread: View {
     }
 }
 
-private struct ReactionSummary: View {
+// Observe metadata once for the visible page and its referenced messages.
+// The query stores models only; plaintext remains confined to MessageBodyText.
+private struct TimelineMetadata<Content: View>: View {
+    @Query private var quotedMessages: [Message]
     @Query private var reactions: [Reaction]
+    let content: ([UUID: Message], [UUID: [String]]) -> Content
 
-    init(messageID: UUID) {
-        _reactions = Query(filter: #Predicate { $0.messageID == messageID })
+    init(messages: [Message], chatID: UUID,
+         @ViewBuilder content: @escaping ([UUID: Message], [UUID: [String]]) -> Content) {
+        let messageIDs = messages.map(\.id)
+        let replyIDs = Array(Set(messages.compactMap(\.replyToID)))
+        _quotedMessages = Query(filter: #Predicate {
+            $0.conversationID == chatID && replyIDs.contains($0.id)
+        })
+        _reactions = Query(filter: #Predicate { messageIDs.contains($0.messageID) })
+        self.content = content
     }
 
     var body: some View {
-        if !reactions.isEmpty {
-            let emoji = reactions.map(\.emoji)
+        let quotedByID = Dictionary(uniqueKeysWithValues: quotedMessages.map { ($0.id, $0) })
+        let reactionsByID = reactions.reduce(into: [UUID: [String]]()) { result, reaction in
+            result[reaction.messageID, default: []].append(reaction.emoji)
+        }
+        content(quotedByID, reactionsByID)
+    }
+}
+
+private struct ReactionSummary: View {
+    let emoji: [String]
+
+    var body: some View {
+        if !emoji.isEmpty {
             Text(emoji.joined(separator: " "))
                 .font(.caption)
                 .padding(.horizontal, 8).padding(.vertical, 3)
@@ -999,18 +1031,13 @@ private struct MessageRow: View {
     let message: Message
     let viewModel: ChatViewModel
     let quotedMessage: Message?
+    let reactions: [String]
+    let transmitting: Bool
+    let queueState: String?
     let showReadReceipts: Bool
     let onReplyTap: () -> Void
     let onOpen: () -> Void
     let onRetry: () -> Void
-
-    private var originalMessage: Message? {
-        if let quotedMessage { return quotedMessage }
-        guard let id = message.replyToID,
-              let original = try? viewModel.context.message(id: id),
-              original.conversationID == message.conversationID else { return nil }
-        return original
-    }
 
     var body: some View {
         HStack {
@@ -1022,8 +1049,8 @@ private struct MessageRow: View {
                     Button(action: onReplyTap) {
                         HStack(spacing: 7) {
                             RoundedRectangle(cornerRadius: 2).frame(width: 3)
-                            if let originalMessage {
-                                MessageBodyText(message: originalMessage, viewModel: viewModel, quoted: true)
+                            if let quotedMessage {
+                                MessageBodyText(message: quotedMessage, viewModel: viewModel, quoted: true)
                                     .lineLimit(2).multilineTextAlignment(.leading)
                             } else {
                                 Text("原消息不可用")
@@ -1056,7 +1083,7 @@ private struct MessageRow: View {
               .padding(.horizontal, 14).padding(.vertical, 9)
               .foregroundStyle(message.isMine ? Color.white : Color.primary)
               .background(message.isMine ? Color.blue : Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 18))
-              if message.isContentAvailable { ReactionSummary(messageID: message.id) }
+              if message.isContentAvailable { ReactionSummary(emoji: reactions) }
               HStack(spacing: 5) {
                   Text(message.timestamp, format: .dateTime.hour().minute())
                   if message.isMine && message.isContentAvailable {
@@ -1064,14 +1091,31 @@ private struct MessageRow: View {
                           Text("仅本机")
                       } else {
                       switch message.deliveryStatus {
-                      case .sending: Text("待发送")
-                      case .failed: Button("发送失败 · 重试", action: onRetry)
+                      case .sending:
+                          if transmitting {
+                              ProgressView().controlSize(.mini)
+                              Text(message.type == .text ? "发送中" : "正在发送附件")
+                          } else { Text("待发送") }
+                      case .failed:
+                          switch queueState {
+                          case "attachmentLost": Button("缺少原密文 · 重试原请求", action: onRetry)
+                          case "attachmentUnavailable": Button("附件关联失败 · 重新确认", action: onRetry)
+                          case "awaitingAcceptance": Button("查询发送确认", action: onRetry)
+                          case "failed": Button("发送失败 · 重试", action: onRetry)
+                          case "identityChanged", "recipientRevoked": Text("发送已暂停")
+                          default: Text("未确认发送")
+                          }
                       case .sent: Text("已发送")
                       case .delivered: Text("已送达")
                       case .read:
                           if showReadReceipts, let date = message.readAt {
                               Text("已读"); Text(date, format: .dateTime.hour().minute())
                           } else { Text("已发送") }
+                      }
+                      if message.deliveryStatus != .failed &&
+                          (queueState == "failed" || queueState == "attachmentUnavailable" ||
+                           queueState == "attachmentLost" || queueState == "awaitingAcceptance") {
+                          Button("重试确认", action: onRetry)
                       }
                       }
                   }
@@ -1103,7 +1147,7 @@ private struct AttachmentActionsView: View {
     }
 }
 
-private struct ImportedPhoto: Transferable {
+struct ImportedPhoto: Transferable {
     let data: Data
 
     static var transferRepresentation: some TransferRepresentation {
@@ -1546,7 +1590,7 @@ private struct LocalSearchView: View {
                 if let friend = model as? Friend { return isSearching || sources.contains(friend.id) }
                 if let item = model as? Attachment { return isSearching || sources.contains(item.id) }
                 return false
-            }) || (isSearching && context.insertedModelsArray.contains { $0 is Friend || $0 is Message || $0 is Conversation }) {
+            }) || (isSearching && context.insertedModelsArray.contains { $0 is Friend || $0 is Message || $0 is Conversation || $0 is Attachment }) {
                 submit()
             }
         }

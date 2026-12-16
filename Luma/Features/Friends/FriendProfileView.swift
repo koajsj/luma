@@ -103,8 +103,9 @@ struct FriendProfileView: View {
     }
 
     private func deleteLocalFriend() throws {
+        let owner = friend.ownerID
         do {
-            let friendID = friend.id, owner = friend.ownerID
+            let friendID = friend.id
             let conversations = try context.fetch(FetchDescriptor<Conversation>(predicate: #Predicate {
                 $0.friendID == friendID && $0.ownerID == owner
             }))
@@ -150,7 +151,6 @@ struct FriendProfileView: View {
             sourceIDs.insert(friendID)
             for attachment in attachments where messageIDs.contains(attachment.messageID) {
                 sourceIDs.insert(attachment.id)
-                try security.deleteLocalAttachment(attachment.id, ownerID: owner)
                 context.delete(attachment)
             }
             for reaction in reactions where messageIDs.contains(reaction.messageID) { context.delete(reaction) }
@@ -180,7 +180,8 @@ struct FriendProfileView: View {
             }
             context.delete(friend)
             try context.save()
-            dismiss()
         } catch { context.rollback(); throw error }
+        try FileTransferService(ownerID: owner, encryption: security.encryptionService()).removeOrphans(in: context)
+        dismiss()
     }
 }

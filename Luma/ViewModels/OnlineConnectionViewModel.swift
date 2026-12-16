@@ -41,7 +41,10 @@ struct OnlineConnectionViewModel {
     }
 
     func devices() async throws -> [RemoteDeviceInfo] {
+        let generation = security.authorizationGeneration
         let data = try await client().request("GET", path: "/devices")
+        try requireCurrentAccount()
+        guard generation == security.authorizationGeneration else { throw MessageStoreError.locked }
         return try JSONDecoder().decode([RemoteDeviceInfo].self, from: data)
     }
 
@@ -52,7 +55,11 @@ struct OnlineConnectionViewModel {
         }
         let generation = security.authorizationGeneration
         let api = try client()
-        _ = try await api.request("DELETE", path: "/devices/\(deviceID.uuidString.lowercased())")
+        _ = try await api.request("DELETE", path: "/devices/\(deviceID.uuidString.lowercased())",
+            beforeTransmission: {
+                try requireCurrentAccount()
+                guard generation == security.authorizationGeneration else { throw MessageStoreError.locked }
+            })
         try requireCurrentAccount()
         guard generation == security.authorizationGeneration else { throw MessageStoreError.locked }
         let repository = RemoteMessageRepository(context: context, user: user, security: security,

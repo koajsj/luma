@@ -195,7 +195,7 @@ struct PrivateMetadataStore {
         attachment.path = ""
         attachment.encryptedPath = nil
         attachment.encryptionMetadata = nil
-        try context.save()
+        do { try context.save() } catch { context.rollback(); throw error }
     }
 
     private func legacyPreferences(for user: User) -> PrivacyPreferences {

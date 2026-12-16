@@ -18,8 +18,16 @@ type Storage interface {
 	Check(context.Context) error
 	newUpload() (*stagedUpload, error)
 	publish(context.Context, string, *stagedUpload, int64) error
-	Open(context.Context, string) (io.ReadCloser, error)
+	syncPublished() error
+	Open(context.Context, string) (*storedObject, error)
 	Delete(context.Context, string) error
+}
+
+var errObjectDamaged = errors.New("stored ciphertext does not match attachment metadata")
+
+type storedObject struct {
+	io.ReadCloser
+	size int64
 }
 
 type stagedUpload struct {
@@ -65,17 +73,19 @@ func (s S3Storage) publish(ctx context.Context, key string, f *stagedUpload, siz
 	return err
 }
 
-func (s S3Storage) Open(ctx context.Context, key string) (io.ReadCloser, error) {
-	object, err := s.Client.GetObject(ctx, s.Bucket, key, minio.GetObjectOptions{})
+// The object service owns durability once a PUT succeeds.
+func (s S3Storage) syncPublished() error { return nil }
+
+func (s S3Storage) Open(ctx context.Context, key string) (*storedObject, error) {
+	// Use the same response for the length and stream so they refer to one object version.
+	object, info, _, err := (minio.Core{Client: s.Client}).GetObject(ctx, s.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
+		if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
+			return nil, os.ErrNotExist
+		}
 		return nil, err
 	}
-	// GetObject is lazy: force the object lookup before a download writes 200.
-	if _, err = object.Stat(); err != nil {
-		_ = object.Close()
-		return nil, err
-	}
-	return object, nil
+	return &storedObject{ReadCloser: object, size: info.Size}, nil
 }
 func (s S3Storage) Delete(ctx context.Context, key string) error {
 	return s.Client.RemoveObject(ctx, s.Bucket, key, minio.RemoveObjectOptions{})
@@ -101,10 +111,6 @@ func (s LocalStorage) Check(ctx context.Context) error {
 		return err
 	}
 	defer f.discard()
-	if err := f.Close(); err != nil {
-		return err
-	}
-	f.File = nil
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -116,12 +122,7 @@ func (s LocalStorage) Check(ctx context.Context) error {
 		_ = os.Remove(probe.Name())
 		return err
 	}
-	if err := os.Rename(f.path, probe.Name()); err != nil {
-		_ = os.Remove(probe.Name())
-		return err
-	}
-	f.path = ""
-	return os.Remove(probe.Name())
+	return errors.Join(s.publishToPath(ctx, probe.Name(), f), removeDurably(probe.Name()))
 }
 
 func NewLocalStorage(root string) (LocalStorage, error) {
@@ -141,6 +142,10 @@ func NewLocalStorage(root string) (LocalStorage, error) {
 		if err := os.Chmod(dir, 0700); err != nil {
 			return LocalStorage{}, err
 		}
+	}
+	// Persist the ciphertext directory's entry within the configured volume.
+	if err := syncDirectory(root); err != nil {
+		return LocalStorage{}, err
 	}
 	return local, nil
 }
@@ -172,19 +177,23 @@ func (s LocalStorage) discardAbandonedUploads(ctx context.Context) error {
 	// Uploads time out after five minutes. Only remove our own abandoned
 	// ciphertext files, never a committed object or an unrelated directory.
 	cutoff := time.Now().Add(-15 * time.Minute)
+	removed := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		entries, err := d.ReadDir(128)
 		if errors.Is(err, io.EOF) {
+			if removed {
+				return d.Sync()
+			}
 			return nil
 		}
 		if err != nil {
 			return err
 		}
 		for _, ent := range entries {
-			if !strings.HasPrefix(ent.Name(), ".upload-") || !ent.Type().IsRegular() {
+			if !strings.HasPrefix(ent.Name(), ".upload-") {
 				continue
 			}
 			info, err := ent.Info()
@@ -198,6 +207,7 @@ func (s LocalStorage) discardAbandonedUploads(ctx context.Context) error {
 				if err := os.Remove(filepath.Join(d.Name(), ent.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
+				removed = true
 			}
 		}
 	}
@@ -216,13 +226,21 @@ func (s LocalStorage) publish(ctx context.Context, key string, f *stagedUpload, 
 	if err != nil {
 		return err
 	}
-	if err = f.Sync(); err != nil {
+	return s.publishToPath(ctx, path, f)
+}
+
+func (s LocalStorage) publishToPath(ctx context.Context, path string, f *stagedUpload) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err = f.Close(); err != nil {
+	if err := f.Sync(); err != nil {
 		return err
 	}
+	err := f.Close()
 	f.File = nil
+	if err != nil {
+		return err
+	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -230,7 +248,24 @@ func (s LocalStorage) publish(ctx context.Context, key string, f *stagedUpload, 
 		return err
 	}
 	f.path = ""
-	return nil
+	return s.syncPublished()
+}
+
+func (s LocalStorage) syncPublished() error {
+	// Persist the new name before the removal of the staging name.
+	if err := syncDirectory(filepath.Dir(s.stagingDir())); err != nil {
+		return err
+	}
+	return syncDirectory(s.stagingDir())
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func (s LocalStorage) Put(ctx context.Context, key string, data []byte) error {
@@ -245,21 +280,47 @@ func (s LocalStorage) Put(ctx context.Context, key string, data []byte) error {
 	return s.publish(ctx, key, f, int64(len(data)))
 }
 
-func (s LocalStorage) Open(_ context.Context, key string) (io.ReadCloser, error) {
+func (s LocalStorage) Open(ctx context.Context, key string) (*storedObject, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	path, err := s.path(key)
 	if err != nil {
 		return nil, err
 	}
-	return os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errObjectDamaged
+	}
+	obj, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
+	if err != nil {
+		return nil, err
+	}
+	info, err = obj.Stat()
+	if err != nil {
+		_ = obj.Close()
+		return nil, err
+	}
+	return &storedObject{ReadCloser: obj, size: info.Size()}, nil
 }
-func (s LocalStorage) Delete(_ context.Context, key string) error {
+func (s LocalStorage) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	path, err := s.path(key)
 	if err != nil {
 		return err
 	}
-	err = os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	return removeDurably(path)
+}
+
+func removeDurably(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return err
+	// A previous delete may have removed the name but failed to sync it.
+	return syncDirectory(filepath.Dir(path))
 }

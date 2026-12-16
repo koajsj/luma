@@ -447,6 +447,20 @@ struct V4SessionVault {
         try keychain.deleteAccounts(prefix: peerPrefix(userID, localDeviceID, remoteUserID))
     }
 
+    /// Terminal local revocation only. The durable access barrier and frozen
+    /// device outbox must both exist before deleting device-bound key material.
+    func purgeRevokedDevice(userID: String, deviceID: UUID) throws {
+        try V4HandshakeRecoveryVault.serial {
+            for category in ["session", "version", "peer"] {
+                try keychain.deleteAccounts(prefix: "v4.\(category).\(userID).\(deviceID.uuidString).")
+            }
+            try deleteDevice(userID: userID, deviceID: deviceID)
+            try V4HandshakeRecoveryVault(keychain: keychain, userID: userID, localDevice: deviceID).purge()
+            try keychain.delete(outgoingAccount(userID, deviceID))
+            try keychain.delete(incomingAccount(userID, deviceID))
+        }
+    }
+
     func purgeAccount(userID: String) throws {
         try keychain.deleteAccounts(prefix: "v4.recovery.\(userID).")
         for category in ["session", "version", "device", "outgoing", "incoming", "peer"] {

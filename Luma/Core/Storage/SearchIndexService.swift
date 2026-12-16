@@ -5,7 +5,7 @@ struct LocalSearchResult: Identifiable {
     let id: UUID
     let sourceID: UUID
     let kind: String
-    let preview: String
+    var preview: String
     let conversationID: UUID?
     var expiresAt: Date?
     var messageID: UUID?
@@ -42,42 +42,55 @@ struct SearchIndexService {
     }
 
     private struct Cursor {
-        var friends: Bool
         var offset = 0
         var finished = false
+        var friendRows: FetchResultsCollection<Friend>?
+        let messageRows: FetchResultsCollection<Message>?
+
+        @MainActor
+        init(scope: Scope, context: ModelContext) throws {
+            if scope.includeFriends {
+                let ownerID = scope.ownerID
+                let fetch = FetchDescriptor<Friend>(predicate: #Predicate { $0.ownerID == ownerID },
+                                                    sortBy: [SortDescriptor(\.id)])
+                friendRows = try context.fetch(fetch, batchSize: SearchIndexService.batchSize)
+            }
+            let chats = scope.chats
+            if chats.isEmpty {
+                messageRows = nil
+            } else {
+                let fetch = FetchDescriptor<Message>(predicate: #Predicate {
+                    chats.contains($0.conversationID) && !$0.deletedLocally
+                }, sortBy: [SortDescriptor(\.timestamp, order: .reverse), SortDescriptor(\.id)])
+                messageRows = try context.fetch(fetch, batchSize: SearchIndexService.batchSize)
+            }
+        }
     }
 
-    /// Neither loaded models nor full decrypted bodies are retained between pages.
+    /// Keep one ordered result per source. Independent OFFSET queries could
+    /// skip or revisit rows after an insertion while matching the previous page.
     private func readPage(_ scope: Scope, cursor: inout Cursor,
-                          visit: (String, UUID, String, Message?) throws -> Void) throws {
+                          visit: (MessageTextSnapshot, UUID, String, Message?) throws -> Void) throws {
         let metadata = PrivateMetadataStore(context: context, encryption: encryption)
-        if cursor.friends {
-            let ownerID = scope.ownerID
-            var fetch = FetchDescriptor<Friend>(predicate: #Predicate { $0.ownerID == ownerID },
-                                                sortBy: [SortDescriptor(\.id)])
-            fetch.fetchLimit = Self.batchSize
-            fetch.fetchOffset = cursor.offset
-            let friends = try context.fetch(fetch)
-            for friend in friends where !scope.hiddenFriends.contains(friend.id) {
+        if let rows = cursor.friendRows {
+            let end = min(cursor.offset + Self.batchSize, rows.endIndex)
+            for friend in rows[cursor.offset..<end] where !scope.hiddenFriends.contains(friend.id) {
                 let profile = try metadata.profile(for: friend)
-                try visit("\(friend.userID) \(profile.nickname) \(profile.remark)", friend.id, "friend", nil)
+                try visit(.resolved("\(friend.userID) \(profile.nickname) \(profile.remark)"), friend.id, "friend", nil)
             }
-            cursor.friends = friends.count == Self.batchSize
-            cursor.offset = cursor.friends ? cursor.offset + friends.count : 0
+            cursor.offset = end
+            if end == rows.endIndex {
+                cursor.friendRows = nil
+                cursor.offset = 0
+            }
             return
         }
 
-        let chats = scope.chats
-        guard !chats.isEmpty else { cursor.finished = true; return }
-        var fetch = FetchDescriptor<Message>(predicate: #Predicate {
-            chats.contains($0.conversationID) && !$0.deletedLocally
-        }, sortBy: [SortDescriptor(\.timestamp, order: .reverse), SortDescriptor(\.id)])
-        fetch.fetchLimit = Self.batchSize
-        fetch.fetchOffset = cursor.offset
-        let page = try context.fetch(fetch)
-        cursor.offset += page.count
-        cursor.finished = page.count < Self.batchSize
-        let messages = page.filter(\.isContentAvailable)
+        guard let rows = cursor.messageRows else { cursor.finished = true; return }
+        let end = min(cursor.offset + Self.batchSize, rows.endIndex)
+        let messages = rows[cursor.offset..<end].filter(\.isContentAvailable)
+        cursor.offset = end
+        cursor.finished = end == rows.endIndex
         let attachmentMessageIDs = messages.filter { $0.type != .text }.map(\.id)
         var names: [UUID: [Attachment]] = [:]
         if !attachmentMessageIDs.isEmpty {
@@ -89,10 +102,10 @@ struct SearchIndexService {
         let store = MessageStore(context: context, encryption: encryption, sessions: sessions)
         for message in messages {
             if message.type == .text || (message.type == .file && names[message.id] == nil) {
-                try visit(try store.displayContent(for: message), message.id, "message", message)
+                try visit(try store.textSnapshot(for: message), message.id, "message", message)
             }
             for attachment in names[message.id] ?? [] {
-                try visit(try metadata.attachmentMetadata(for: attachment).name, attachment.id, "file", message)
+                try visit(.resolved(try metadata.attachmentMetadata(for: attachment).name), attachment.id, "file", message)
             }
         }
     }
@@ -103,21 +116,38 @@ struct SearchIndexService {
         guard !query.isEmpty else { return [] }
         try checkAccess()
         let scope = try scope(for: user.id, conversationID: conversationID, locked: false)
-        var cursor = Cursor(friends: scope.includeFriends)
+        var cursor = try Cursor(scope: scope, context: context)
         var results: [LocalSearchResult] = []
         while !cursor.finished && results.count < Self.resultLimit {
             await Task.yield()
             try Task.checkCancellation()
             try checkAccess()
-            try readPage(scope, cursor: &cursor) { text, sourceID, kind, message in
-                guard results.count < Self.resultLimit,
-                      let match = text.range(of: query, options: [.caseInsensitive], locale: .current) else { return }
-                let start = text.index(match.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
-                let preview = (start == text.startIndex ? "" : "…") + String(text[start...].prefix(160))
-                results.append(LocalSearchResult(id: UUID(), sourceID: sourceID, kind: kind, preview: preview,
-                                                 conversationID: message?.conversationID, expiresAt: message?.expiresAt,
-                                                 messageID: message?.id))
+            var page: [(MessageTextSnapshot, LocalSearchResult)] = []
+            try readPage(scope, cursor: &cursor) { content, sourceID, kind, message in
+                page.append((content, LocalSearchResult(id: sourceID, sourceID: sourceID, kind: kind, preview: "",
+                    conversationID: message?.conversationID, expiresAt: message?.expiresAt, messageID: message?.id)))
             }
+            let matches = try await Self.match(page, query: query, encryption: encryption,
+                                               limit: Self.resultLimit - results.count)
+            try Task.checkCancellation()
+            try checkAccess()
+            results.append(contentsOf: matches)
+        }
+        return results.filter { ($0.expiresAt ?? .distantFuture) > .now }
+    }
+
+    private nonisolated static func match(_ page: [(MessageTextSnapshot, LocalSearchResult)], query: String,
+                                          encryption: EncryptionService, limit: Int) async throws -> [LocalSearchResult] {
+        var results: [LocalSearchResult] = []
+        for (content, row) in page {
+            try Task.checkCancellation()
+            let text = try content.text(using: encryption)
+            guard let match = text.range(of: query, options: [.caseInsensitive], locale: .current) else { continue }
+            let start = text.index(match.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
+            var result = row
+            result.preview = (start == text.startIndex ? "" : "…") + String(text[start...].prefix(160))
+            results.append(result)
+            if results.count == limit { break }
         }
         return results
     }
@@ -125,10 +155,11 @@ struct SearchIndexService {
     func rebuild(for user: User, lockAllChats: Bool = false) throws {
         let ownerID = user.id
         let scope = try scope(for: ownerID, conversationID: nil, locked: lockAllChats)
-        var cursor = Cursor(friends: scope.includeFriends)
+        var cursor = try Cursor(scope: scope, context: context)
         var entries: [SearchIndexEntry] = []
         while !cursor.finished {
-            try readPage(scope, cursor: &cursor) { text, sourceID, kind, _ in
+            try readPage(scope, cursor: &cursor) { content, sourceID, kind, _ in
+                let text = try content.text(using: encryption)
                 guard !text.isEmpty else { return }
                 let binding = Data("luma-index-v1|\(ownerID.uuidString)|\(sourceID.uuidString)|\(kind)".utf8)
                 let bytes = try encryption.encrypt(Data(text.utf8), authenticatedData: binding).bytes

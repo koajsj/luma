@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"luma/backend/internal/friend"
 	"luma/backend/internal/middleware"
 	events "luma/backend/internal/sync"
 )
@@ -58,9 +59,27 @@ func (s Service) SessionControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	// As with v4 events, serialize duplicate IDs before taking device locks.
+	lock := sha256.Sum256([]byte(id.String()))
+	if _, err = tx.Exec(r.Context(), "SELECT pg_advisory_xact_lock($1)", int64(binary.BigEndian.Uint64(lock[:8]))); err != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
+	// Match the order in V4Event: operation ID, friendship pair, devices.
+	// Recheck the resolved owner under the device lock before authorizing.
+	var owner string
+	err = tx.QueryRow(r.Context(), "SELECT user_id FROM devices WHERE id=$1", receiver).Scan(&owner)
+	if err == pgx.ErrNoRows {
+		middleware.Fail(w, r, 403, "forbidden")
+		return
+	}
+	if err != nil || (owner != actor.UserID && friend.LockPair(r, tx, actor.UserID, owner) != nil) {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
 	// Lock both device rows in stable order so revocation and delivery cannot race.
 	rows, err := tx.Query(r.Context(), `SELECT d.id::text,d.user_id::text FROM devices d JOIN users u ON u.id=d.user_id
-  WHERE d.id=ANY($1::uuid[]) AND d.revoked_at IS NULL AND u.disabled_at IS NULL ORDER BY d.id FOR UPDATE OF d`, []string{actor.DeviceID, receiver.String()})
+  WHERE d.id=ANY($1::uuid[]) AND d.revoked_at IS NULL AND u.disabled_at IS NULL ORDER BY d.id FOR NO KEY UPDATE OF d`, []string{actor.DeviceID, receiver.String()})
 	if err != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
@@ -82,7 +101,7 @@ func (s Service) SessionControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	peer, ok := users[receiver.String()]
-	if !ok || users[actor.DeviceID] != actor.UserID {
+	if !ok || peer != owner || users[actor.DeviceID] != actor.UserID {
 		middleware.Fail(w, r, 403, "forbidden")
 		return
 	}
@@ -97,11 +116,6 @@ func (s Service) SessionControl(w http.ResponseWriter, r *http.Request) {
 	}
 	if !allowed {
 		middleware.Fail(w, r, 403, "forbidden")
-		return
-	}
-	lock := sha256.Sum256([]byte(id.String()))
-	if _, err = tx.Exec(r.Context(), "SELECT pg_advisory_xact_lock($1)", int64(binary.BigEndian.Uint64(lock[:8]))); err != nil {
-		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
 	var oldHash []byte

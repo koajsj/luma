@@ -3,17 +3,20 @@ package message_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"luma/backend/internal/database"
+	"luma/backend/internal/file"
 	"luma/backend/internal/message"
 	"luma/backend/internal/middleware"
 )
@@ -139,8 +142,16 @@ func TestV4ControlEventsAreOpaqueIdempotentAndAuthorized(t *testing.T) {
 	// once and deduplicated after its response is lost.
 	newID := uuid.NewString()
 	newAttachmentID := uuid.NewString()
+	storage, err := file.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte{2})
+	if err = os.WriteFile(filepath.Join(storage.Root, "ciphertext", newAttachmentID), []byte{2}, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.Exec(ctx, "INSERT INTO attachments(id,owner_user_id,object_key,ciphertext_size,ciphertext_hash,status) VALUES($1,$2,$3,1,$4,'verified')",
-		newAttachmentID, a, "ciphertext/"+newAttachmentID, []byte{2}); err != nil {
+		newAttachmentID, a, "ciphertext/"+newAttachmentID, digest[:]); err != nil {
 		t.Fatal(err)
 	}
 	sendBody, _ := json.Marshal(map[string]any{"messageID": strings.ToUpper(newID),
@@ -155,7 +166,7 @@ func TestV4ControlEventsAreOpaqueIdempotentAndAuthorized(t *testing.T) {
 		req = req.WithContext(middleware.WithIdentity(req.Context(),
 			middleware.Identity{UserID: a, DeviceID: ad}))
 		w := httptest.NewRecorder()
-		(message.Service{DB: db, Notify: noOpNotifier{}}).Send(w, req)
+		(message.Service{DB: db, Notify: noOpNotifier{}, Files: file.Service{Storage: storage}}).Send(w, req)
 		if w.Code != expected {
 			t.Fatalf("uppercase send retry %d: %d %s", attempt, w.Code, w.Body.String())
 		}
@@ -184,7 +195,7 @@ func TestV4ControlEventsAreOpaqueIdempotentAndAuthorized(t *testing.T) {
 	retry.Header.Set("Idempotency-Key", newID)
 	retry = retry.WithContext(middleware.WithIdentity(retry.Context(), middleware.Identity{UserID: a, DeviceID: ad}))
 	w := httptest.NewRecorder()
-	(message.Service{DB: db, Notify: noOpNotifier{}}).Send(w, retry)
+	(message.Service{DB: db, Notify: noOpNotifier{}, Files: file.Service{Storage: storage}}).Send(w, retry)
 	if w.Code != http.StatusOK {
 		t.Fatalf("stored request not acknowledged after friendship change: %d %s", w.Code, w.Body.String())
 	}

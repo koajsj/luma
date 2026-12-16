@@ -5,10 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"sort"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"luma/backend/internal/middleware"
 	"luma/backend/internal/sync"
 )
@@ -63,7 +66,7 @@ func (s Service) V4Event(w http.ResponseWriter, r *http.Request) {
 	encoded, _ := json.Marshal(in)
 	digest := sha256.Sum256(encoded)
 	actor := middleware.Current(r)
-	tx, err := s.DB.Begin(r.Context())
+	tx, err := s.DB.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
@@ -74,6 +77,9 @@ func (s Service) V4Event(w http.ResponseWriter, r *http.Request) {
 	eventKey := sha256.Sum256([]byte(in.EventID))
 	if _, err = tx.Exec(r.Context(), "SELECT pg_advisory_xact_lock($1)", int64(binary.BigEndian.Uint64(eventKey[:8]))); err != nil {
 		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
+	if !authorizeWrite(w, r, tx) {
 		return
 	}
 	var oldHash []byte
@@ -94,7 +100,9 @@ func (s Service) V4Event(w http.ResponseWriter, r *http.Request) {
 	var conversationID, senderUserID string
 	var revision, version int
 	var deleted bool
-	err = tx.QueryRow(r.Context(), "SELECT conversation_id,sender_user_id,revision,encryption_version,deleted_at IS NOT NULL FROM messages WHERE id=$1 FOR UPDATE", in.MessageID).Scan(&conversationID, &senderUserID, &revision, &version, &deleted)
+	// Mutations serialize on the message without blocking the foreign-key
+	// check of a concurrent delivery receipt that already holds the receipt row.
+	err = tx.QueryRow(r.Context(), "SELECT conversation_id,sender_user_id,revision,encryption_version,deleted_at IS NOT NULL FROM messages WHERE id=$1 FOR NO KEY UPDATE", in.MessageID).Scan(&conversationID, &senderUserID, &revision, &version, &deleted)
 	if err != nil || conversationID != in.ConversationID || version != 4 || deleted {
 		middleware.Fail(w, r, 404, "not_found")
 		return
@@ -132,7 +140,12 @@ func (s Service) V4Event(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err = tx.Exec(r.Context(), "INSERT INTO v4_message_events(event_id,message_id,sender_device_id,request_hash) VALUES($1,$2,$3,$4)", in.EventID, in.MessageID, actor.DeviceID, digest[:]); err != nil {
-		middleware.Fail(w, r, 409, "event_conflict")
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			middleware.Fail(w, r, 409, "event_conflict")
+		} else {
+			middleware.Fail(w, r, 503, "storage_unavailable")
+		}
 		return
 	}
 	if in.Type == "message.edited" {
@@ -151,6 +164,11 @@ func (s Service) V4Event(w http.ResponseWriter, r *http.Request) {
 		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
+	// Lock target device counters in the same order as Send. Preserve the
+	// original request digest above for exact retries from earlier clients.
+	sort.Slice(in.RecipientEnvelopes, func(a, b int) bool {
+		return in.RecipientEnvelopes[a].RecipientDeviceID < in.RecipientEnvelopes[b].RecipientDeviceID
+	})
 	seqs := map[string]int64{}
 	for _, env := range in.RecipientEnvelopes {
 		seqs[env.RecipientDeviceID], err = sync.Append(r.Context(), tx, env.RecipientDeviceID, in.Type, actual[env.RecipientDeviceID], map[string]any{

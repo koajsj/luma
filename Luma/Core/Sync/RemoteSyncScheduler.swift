@@ -31,8 +31,16 @@ final class RemoteSyncScheduler {
         let store = RemoteSessionStore()
         let repository: RemoteMessageRepository
         do {
-            guard try security.currentUserID() == user.userID,
-                  let registration = try store.registration(for: user.userID) else { return }
+            guard try security.currentUserID() == user.userID else { return }
+            if let cleanup = try store.deviceCleanup(for: user.userID) {
+                let client = try RemoteAPIClient(baseURL: cleanup.registration.baseURL, userID: user.userID)
+                let repository = RemoteMessageRepository(context: context, user: user, security: security,
+                    client: client, registration: cleanup.registration)
+                try repository.clearRevokedAccess()
+                errorMessage = RemoteError.deviceRevoked.localizedDescription
+                return
+            }
+            guard let registration = try store.registration(for: user.userID) else { return }
             guard try store.tokens(for: user.userID) != nil else {
                 errorMessage = RemoteError.authenticationExpired.localizedDescription
                 return

@@ -124,15 +124,17 @@ struct IdentityVerificationView: View {
         }
         .task(id: scannedPhoto) {
             guard let item = scannedPhoto, let code = safetyCode else { return }
+            let generation = security.authorizationGeneration
             verifiedCode = nil
             defer { if !Task.isCancelled { scannedPhoto = nil } }
             do {
-                guard let bytes = try await item.loadTransferable(type: Data.self),
-                      try await Self.matchesQRCode(bytes, code: code) else {
+                guard let photo = try await item.loadTransferable(type: ImportedPhoto.self),
+                      generation == security.authorizationGeneration,
+                      try await Self.matchesQRCode(photo.data, code: code) else {
                     throw V4ProtocolError.untrustedIdentity
                 }
                 try Task.checkCancellation()
-                guard code == safetyCode, item == scannedPhoto, fingerprint == currentFingerprint,
+                guard generation == security.authorizationGeneration, code == safetyCode, item == scannedPhoto, fingerprint == currentFingerprint,
                       try security.currentUserID() == user.userID else { return }
                 verifiedCode = code
                 showingSafetyCode = true
@@ -163,7 +165,9 @@ struct IdentityVerificationView: View {
     }
 
     private nonisolated static func matchesQRCode(_ bytes: Data, code: String) async throws -> Bool {
+        try Task.checkCancellation()
         let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
         try VNImageRequestHandler(data: bytes).perform([request])
         let observations = request.results ?? []
         let payload = observations.first { $0.symbology == .qr }?.payloadStringValue

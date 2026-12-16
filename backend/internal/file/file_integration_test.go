@@ -31,10 +31,12 @@ func TestLocalFileFlowAndAccessControl(t *testing.T) {
 	}
 	defer db.Close()
 	owner, stranger := uuid.NewString(), uuid.NewString()
-	for _, id := range []string{owner, stranger} {
-		_, err = db.Exec(context.Background(),
-			"INSERT INTO users(id,user_id,identity_public_key) VALUES($1,$2,$3)",
-			id, "file_"+id[:8], []byte{1})
+	devices := map[string]string{owner: uuid.NewString(), stranger: uuid.NewString()}
+	for id, device := range devices {
+		_, err = db.Exec(context.Background(), `WITH account AS (
+			INSERT INTO users(id,user_id,identity_public_key) VALUES($1,$2,$3) RETURNING id
+		) INSERT INTO devices(id,user_id,device_name,device_public_key,auth_public_key)
+			SELECT $4,id,'file',$3,$3 FROM account`, id, "file_"+id[:8], []byte{1}, device)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +48,7 @@ func TestLocalFileFlowAndAccessControl(t *testing.T) {
 	svc := Service{DB: db, Storage: storage}
 	call := func(method, path, user string, body []byte, handler http.HandlerFunc) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewReader(body))
-		req = req.WithContext(middleware.WithIdentity(req.Context(), middleware.Identity{UserID: user}))
+		req = req.WithContext(middleware.WithIdentity(req.Context(), middleware.Identity{UserID: user, DeviceID: devices[user]}))
 		w := httptest.NewRecorder()
 		handler(w, req)
 		return w
@@ -70,7 +72,7 @@ func TestLocalFileFlowAndAccessControl(t *testing.T) {
 	withID := func(method, user string, body []byte, handler http.HandlerFunc) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, fmt.Sprintf("/v1/files/%s/content", created.AttachmentID), bytes.NewReader(body))
 		req.SetPathValue("id", created.AttachmentID)
-		req = req.WithContext(middleware.WithIdentity(req.Context(), middleware.Identity{UserID: user}))
+		req = req.WithContext(middleware.WithIdentity(req.Context(), middleware.Identity{UserID: user, DeviceID: devices[user]}))
 		w := httptest.NewRecorder()
 		handler(w, req)
 		return w

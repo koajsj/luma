@@ -166,53 +166,90 @@ struct LocalMessageRepository: MessageRepository {
             return
         }
         guard let message else { throw MessageRepositoryError.invalidEvent }
-        switch event.kind {
-        case .newMessage: break
-        case .messageSent:
-            guard message.isMine, message.deliveryStatus == .sending else { return }
-            message.deliveryStatus = .sent
-        case .messageDelivered:
-            guard message.isMine, message.deliveryStatus == .sent else { return }
-            message.deliveryStatus = .delivered; message.deliveredAt = event.timestamp
-        case .messageRead:
-            guard message.isMine, message.deliveryStatus == .delivered,
-                  let payload = event.payload,
-                  let receipt = try? JSONDecoder().decode(ReadReceiptEvent.self, from: payload),
-                  receipt.messageID == message.id else { return }
-            message.deliveryStatus = .read; message.readAt = receipt.timestamp
-        case .messageDeleted:
-            if let deletedAt = message.deletedAt, deletedAt >= event.timestamp { return }
-            message.deleted = true
-            message.deletedForEveryone = event.payload?.first == 1
-            message.deletedAt = event.timestamp
-        case .reactionAdded:
-            guard let payload = event.payload,
-                  let reaction = try? JSONDecoder().decode(ReactionEventPayload.self, from: payload),
-                  ["👍", "❤️", "😂", "‼️"].contains(reaction.emoji) else { throw MessageRepositoryError.invalidEvent }
-            let existing = try context.fetch(FetchDescriptor<Reaction>()).first {
-                $0.messageID == message.id && $0.reactorID == reaction.reactorID
+        var cleanupOwner: UUID?
+        var deletedAttachments: [UUID] = []
+        do {
+            switch event.kind {
+            case .newMessage: break
+            case .messageSent:
+                guard message.isMine, message.deliveryStatus == .sending else { return }
+                message.deliveryStatus = .sent
+            case .messageDelivered:
+                guard message.isMine, message.deliveryStatus == .sent else { return }
+                message.deliveryStatus = .delivered; message.deliveredAt = event.timestamp
+            case .messageRead:
+                guard message.isMine, message.deliveryStatus == .delivered,
+                      let payload = event.payload,
+                      let receipt = try? JSONDecoder().decode(ReadReceiptEvent.self, from: payload),
+                      receipt.messageID == message.id else { return }
+                message.deliveryStatus = .read; message.readAt = receipt.timestamp
+            case .messageDeleted:
+                if let deletedAt = message.deletedAt, deletedAt >= event.timestamp { return }
+                if message.transportEncryptionVersion == 4 {
+                    // Local deletion must not erase an unsealed intent or the
+                    // authenticated descriptor needed to repair a sealed send.
+                    let id = message.id
+                    guard try context.fetchCount(FetchDescriptor<OutgoingMessageQueueItem>(
+                        predicate: #Predicate { $0.messageID == id && $0.state != "sent" })) == 0,
+                          try context.fetchCount(FetchDescriptor<V4PendingEvent>(
+                        predicate: #Predicate { $0.messageID == id })) == 0 else {
+                        throw OutgoingQueueError.unconfirmed
+                    }
+                }
+                message.deleted = true
+                message.deletedForEveryone = event.payload?.first == 1
+                message.deletedAt = event.timestamp
+            case .reactionAdded:
+                guard let payload = event.payload,
+                      let reaction = try? JSONDecoder().decode(ReactionEventPayload.self, from: payload),
+                      ["👍", "❤️", "😂", "‼️"].contains(reaction.emoji) else { throw MessageRepositoryError.invalidEvent }
+                let existing = try context.fetch(FetchDescriptor<Reaction>()).first {
+                    $0.messageID == message.id && $0.reactorID == reaction.reactorID
+                }
+                if let existing { existing.emoji = reaction.emoji }
+                else { context.insert(Reaction(messageID: message.id, emoji: reaction.emoji, reactorID: reaction.reactorID)) }
+            case .messageEdited:
+                guard let bytes = event.payload, message.type == .text else { throw MessageRepositoryError.invalidEvent }
+                if let editedAt = message.editedAt, editedAt >= event.timestamp { return }
+                let candidate = Message(conversationID: message.conversationID, type: .text, isMine: message.isMine)
+                let edited = message.encryptionVersion == 2 ? try? JSONDecoder().decode(EditedMessagePayload.self, from: bytes) : nil
+                candidate.id = message.id; candidate.ciphertext = edited?.ciphertext ?? bytes
+                candidate.encryptionVersion = message.encryptionVersion
+                candidate.senderID = message.senderID
+                candidate.sessionKeyVersion = edited?.sessionKeyVersion ?? message.sessionKeyVersion
+                candidate.messageKeyIndex = edited?.messageKeyIndex ?? message.messageKeyIndex
+                _ = try store.displayContent(for: candidate)
+                message.ciphertext = candidate.ciphertext
+                message.sessionKeyVersion = candidate.sessionKeyVersion
+                message.messageKeyIndex = candidate.messageKeyIndex
+                message.editedAt = event.timestamp
             }
-            if let existing { existing.emoji = reaction.emoji }
-            else { context.insert(Reaction(messageID: message.id, emoji: reaction.emoji, reactorID: reaction.reactorID)) }
-        case .messageEdited:
-            guard let bytes = event.payload, message.type == .text else { throw MessageRepositoryError.invalidEvent }
-            if let editedAt = message.editedAt, editedAt >= event.timestamp { return }
-            let candidate = Message(conversationID: message.conversationID, type: .text, isMine: message.isMine)
-            let edited = message.encryptionVersion == 2 ? try? JSONDecoder().decode(EditedMessagePayload.self, from: bytes) : nil
-            candidate.id = message.id; candidate.ciphertext = edited?.ciphertext ?? bytes
-            candidate.encryptionVersion = message.encryptionVersion
-            candidate.senderID = message.senderID
-            candidate.sessionKeyVersion = edited?.sessionKeyVersion ?? message.sessionKeyVersion
-            candidate.messageKeyIndex = edited?.messageKeyIndex ?? message.messageKeyIndex
-            _ = try store.displayContent(for: candidate)
-            message.ciphertext = candidate.ciphertext
-            message.sessionKeyVersion = candidate.sessionKeyVersion
-            message.messageKeyIndex = candidate.messageKeyIndex
-            message.editedAt = event.timestamp
+            message.lastEventID = event.id
+            if event.kind == .messageDeleted && message.type != .text {
+                let chatID = message.conversationID
+                guard let conversation = try context.fetch(FetchDescriptor<Conversation>(predicate: #Predicate {
+                    $0.id == chatID
+                })).first else { throw MessageRepositoryError.missingConversation }
+                cleanupOwner = conversation.ownerID
+                let messageID = message.id
+                let attachments = try context.fetch(FetchDescriptor<Attachment>(predicate: #Predicate {
+                    $0.messageID == messageID
+                }))
+                deletedAttachments = attachments.map(\.id)
+                if message.transportEncryptionVersion != 4 {
+                    for attachment in attachments { context.delete(attachment) }
+                }
+            }
+            try store.retainV4Tombstone(for: message)
+            try context.save()
+        } catch { context.rollback(); throw error }
+        if let cleanupOwner {
+            let files = FileTransferService(ownerID: cleanupOwner, encryption: encryption)
+            for id in deletedAttachments {
+                guard try context.fetchCount(FetchDescriptor<Attachment>(predicate: #Predicate { $0.id == id })) == 0 else { continue }
+                try files.delete(attachmentID: id)
+            }
         }
-        message.lastEventID = event.id
-        try store.retainV4Tombstone(for: message)
-        try context.save()
     }
 
     private func newMessageEvent(for message: Message) throws -> MessageEvent {

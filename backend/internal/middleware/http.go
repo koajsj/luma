@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 	"io"
 	"net"
@@ -29,6 +30,18 @@ func WithIdentity(ctx context.Context, i Identity) context.Context {
 	return context.WithValue(ctx, identityKey, i)
 }
 func Current(r *http.Request) Identity { i, _ := r.Context().Value(identityKey).(Identity); return i }
+
+// LockActiveDevice shares the account lock taken exclusively by device roster
+// mutations. Use a fresh statement after waiting: the original HTTP check may
+// predate revocation, especially when a request streamed a large body.
+func LockActiveDevice(ctx context.Context, tx pgx.Tx, identity Identity) error {
+	var n int
+	if err := tx.QueryRow(ctx, "SELECT 1 FROM users WHERE id=$1 AND disabled_at IS NULL FOR SHARE", identity.UserID).Scan(&n); err != nil {
+		return err
+	}
+	return tx.QueryRow(ctx, "SELECT 1 FROM devices WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL", identity.DeviceID, identity.UserID).Scan(&n)
+}
+
 func JSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

@@ -220,11 +220,6 @@ final class SecurityManager {
         PrivateMetadataStore(context: context, encryption: try encryptionService())
     }
 
-    func deleteLocalAttachment(_ attachmentID: UUID, ownerID: UUID) throws {
-        try FileTransferService(ownerID: ownerID, encryption: encryptionService())
-            .delete(attachmentID: attachmentID)
-    }
-
     func preferences(for user: User, context: ModelContext) throws -> PrivacyPreferences {
         try privateStore(context: context).preferences(for: user)
     }
@@ -331,6 +326,8 @@ final class SecurityManager {
                 try V4SessionVault(keychain: keychain).purgeAccount(userID: marker.userID)
                 try RemoteSessionStore(keychain: keychain).clearAll(for: marker.userID)
                 try keychain.delete(sessionAccount)
+                try FileTransferService.purgeAccount(ownerID: marker.ownerID)
+                try RemoteSessionStore(keychain: keychain).clearDeviceCleanup(for: marker.userID)
                 marker.state = "completed"
                 try context.save()
                 context.delete(marker)
@@ -383,7 +380,6 @@ final class SecurityManager {
         let v4Events = try context.fetch(FetchDescriptor<V4PendingEvent>()).filter { $0.ownerID == user.id }
         let cleanupMarkers = try context.fetch(FetchDescriptor<CleanupState>()).filter { $0.ownerID == user.id && $0.id != marker.id }
 
-        try FileTransferService.purgeAccount(ownerID: user.id)
         try BackupManager.deleteTemporaryExports(for: user.userID)
         // Clear Keychain first: deletion cannot leave an account with readable encrypted data.
         try lifecycle.deleteKeys(for: user, context: context)
@@ -410,7 +406,9 @@ final class SecurityManager {
         for item in devices { context.delete(item) }
         context.delete(user)
         try context.save()
+        try FileTransferService.purgeAccount(ownerID: marker.ownerID)
         try keychain.delete(sessionAccount)
+        try RemoteSessionStore(keychain: keychain).clearDeviceCleanup(for: marker.userID)
         marker.state = "completed"
         try context.save()
         context.delete(marker)

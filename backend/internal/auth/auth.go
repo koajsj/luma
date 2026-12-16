@@ -153,7 +153,7 @@ func (s Service) Token(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	var key, nonceHash []byte
 	var uid string
-	e = tx.QueryRow(r.Context(), "SELECT d.auth_public_key,d.user_id,c.nonce_hash FROM devices d JOIN users u ON u.id=d.user_id JOIN auth_challenges c ON c.device_id=d.id WHERE d.id=$1 AND d.revoked_at IS NULL AND u.disabled_at IS NULL AND c.id=$2 AND c.purpose='login' AND c.expires_at>now() AND c.used_at IS NULL FOR UPDATE OF c", in.DeviceID, in.ChallengeID).Scan(&key, &uid, &nonceHash)
+	e = tx.QueryRow(r.Context(), "SELECT d.auth_public_key,d.user_id,c.nonce_hash FROM devices d JOIN users u ON u.id=d.user_id JOIN auth_challenges c ON c.device_id=d.id WHERE d.id=$1 AND d.revoked_at IS NULL AND u.disabled_at IS NULL AND c.id=$2 AND c.purpose='login' AND c.expires_at>now() AND c.used_at IS NULL FOR UPDATE OF d,c", in.DeviceID, in.ChallengeID).Scan(&key, &uid, &nonceHash)
 	if e != nil || !equalHash(nonceHash, crypto.Hash(in.Nonce)) || !crypto.VerifyEd25519(key, sig, "luma.login.v1\n"+in.Nonce+"\n"+in.DeviceID) {
 		middleware.Fail(w, r, 401, "invalid_credentials")
 		return
@@ -191,19 +191,17 @@ func (s Service) Refresh(w http.ResponseWriter, r *http.Request) {
 	if !middleware.Decode(w, r, &in) {
 		return
 	}
-	tx, e := s.DB.Begin(r.Context())
-	if e != nil {
-		middleware.Fail(w, r, 503, "storage_unavailable")
-		return
-	}
-	defer tx.Rollback(r.Context())
-	var did, family string
+	// Check the signed proof before reserving a transaction/row lock across Redis.
+	hash := crypto.Hash(in.RefreshToken)
+	var did string
 	var publicKey []byte
-	var used bool
-	e = tx.QueryRow(r.Context(), "SELECT rs.device_id,rs.family_id,rs.used_at IS NOT NULL,d.auth_public_key FROM refresh_sessions rs JOIN devices d ON d.id=rs.device_id JOIN users u ON u.id=d.user_id WHERE u.disabled_at IS NULL AND rs.token_hash=$1 AND rs.expires_at>now() AND rs.revoked_at IS NULL AND d.revoked_at IS NULL FOR UPDATE OF rs", crypto.Hash(in.RefreshToken)).Scan(&did, &family, &used, &publicKey)
+	e := s.DB.QueryRow(r.Context(), `SELECT d.id,d.auth_public_key FROM refresh_sessions rs
+		JOIN devices d ON d.id=rs.device_id JOIN users u ON u.id=d.user_id
+		WHERE u.disabled_at IS NULL AND rs.token_hash=$1 AND rs.expires_at>now()
+		AND rs.revoked_at IS NULL AND d.revoked_at IS NULL`, hash).Scan(&did, &publicKey)
 	if e != nil {
 		var revoked bool
-		if !errors.Is(e, pgx.ErrNoRows) || tx.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM refresh_sessions rs JOIN devices d ON d.id=rs.device_id WHERE rs.token_hash=$1 AND d.revoked_at IS NOT NULL)", crypto.Hash(in.RefreshToken)).Scan(&revoked) != nil {
+		if !errors.Is(e, pgx.ErrNoRows) || s.DB.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM refresh_sessions rs JOIN devices d ON d.id=rs.device_id WHERE rs.token_hash=$1 AND d.revoked_at IS NOT NULL)", hash).Scan(&revoked) != nil {
 			middleware.Fail(w, r, 503, "storage_unavailable")
 			return
 		}
@@ -215,6 +213,37 @@ func (s Service) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.proof(w, r, did, publicKey, in.RefreshToken) {
+		return
+	}
+	tx, e := s.DB.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if e != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	// Take the device lock before any session locks, as in logout and device
+	// revocation. Re-read the family under a fresh snapshot after waiting.
+	var active int
+	e = tx.QueryRow(r.Context(), `SELECT 1 FROM devices d JOIN users u ON u.id=d.user_id
+		WHERE d.id=$1 AND d.auth_public_key=$2 AND d.revoked_at IS NULL AND u.disabled_at IS NULL
+		FOR UPDATE OF d`, did, publicKey).Scan(&active)
+	if errors.Is(e, pgx.ErrNoRows) {
+		middleware.Fail(w, r, 401, "device_revoked")
+		return
+	}
+	var family string
+	var used bool
+	if e == nil {
+		e = tx.QueryRow(r.Context(), `SELECT family_id,used_at IS NOT NULL FROM refresh_sessions
+			WHERE device_id=$1 AND token_hash=$2 AND expires_at>clock_timestamp() AND revoked_at IS NULL
+			FOR UPDATE`, did, hash).Scan(&family, &used)
+	}
+	if errors.Is(e, pgx.ErrNoRows) {
+		middleware.Fail(w, r, 401, "invalid_refresh_token")
+		return
+	}
+	if e != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
 		return
 	}
 	if used {
@@ -229,7 +258,7 @@ func (s Service) Refresh(w http.ResponseWriter, r *http.Request) {
 		middleware.Fail(w, r, 401, "refresh_reuse_detected")
 		return
 	}
-	_, e = tx.Exec(r.Context(), "UPDATE refresh_sessions SET used_at=now() WHERE token_hash=$1", crypto.Hash(in.RefreshToken))
+	_, e = tx.Exec(r.Context(), "UPDATE refresh_sessions SET used_at=now() WHERE token_hash=$1", hash)
 	if e == nil {
 		_, e = tx.Exec(r.Context(), "UPDATE access_sessions SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL", family)
 	}
@@ -247,6 +276,12 @@ func (s Service) Revoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	var device string
+	e = tx.QueryRow(r.Context(), "SELECT id FROM devices WHERE id=$1 AND user_id=$2 FOR UPDATE", i.DeviceID, i.UserID).Scan(&device)
+	if e != nil {
+		middleware.Fail(w, r, 503, "storage_unavailable")
+		return
+	}
 	_, e = tx.Exec(r.Context(), "UPDATE access_sessions SET revoked_at=now() WHERE device_id=$1 AND revoked_at IS NULL", i.DeviceID)
 	if e == nil {
 		_, e = tx.Exec(r.Context(), "UPDATE refresh_sessions SET revoked_at=now() WHERE device_id=$1 AND revoked_at IS NULL", i.DeviceID)
